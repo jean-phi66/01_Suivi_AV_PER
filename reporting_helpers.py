@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import glob
+import json
 import os
 from pathlib import Path
 from typing import Any
@@ -9,12 +10,101 @@ import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 
-from config import REAL_DATA_FONDS_PATH
-from tri_integration import build_contract_tri_history
+from config import BASE_EXPORTS_PATH, REAL_DATA_FONDS_PATH
+from pdf_tri_analysis import compute_tri_at_valuation
+from tri_integration import build_contract_aliases, build_contract_tri_history
 from typage_fonds_utils import load_typage_config, map_simplified_type
 from waterfall_graphs import generate_allocations_waterfall, generate_contrats_waterfall
 
 DEFAULT_MAPPING_PATH = Path(__file__).resolve().parent / "defaults" / "typage_fonds_portefeuille.json"
+SURAVENIR_DETAILS_PATH = Path(BASE_EXPORTS_PATH) / "04_Opérations" / "suravenir_contract_details.json"
+
+
+def suravenir_details_signature(path: Path = SURAVENIR_DETAILS_PATH) -> tuple:
+    """Signature (mtime, taille) du fichier JSON des caractéristiques Suravenir pour invalider les caches."""
+    try:
+        if not path.exists():
+            return ()
+        st_res = path.stat()
+        return (st_res.st_mtime_ns, st_res.st_size)
+    except OSError:
+        return ()
+
+
+def load_suravenir_contract_details(path: Path = SURAVENIR_DETAILS_PATH) -> dict[str, dict[str, Any]]:
+    """Charge le cache JSON des caractéristiques Suravenir (intérêts nets fonds euros & frais UC)."""
+    if not path.exists():
+        return {}
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, json.JSONDecodeError):
+        return {}
+    if isinstance(payload, dict) and isinstance(payload.get("contracts"), dict):
+        return payload["contracts"]
+    return {}
+
+
+def get_suravenir_details_for_contract(
+    contrat_num: object,
+    details_map: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any] | None:
+    """Retourne les caractéristiques Suravenir appariées à un numéro de contrat."""
+    if details_map is None:
+        details_map = load_suravenir_contract_details()
+    if not details_map or contrat_num is None:
+        return None
+
+    raw_key = str(contrat_num).strip()
+    if not raw_key:
+        return None
+    if raw_key in details_map:
+        return details_map[raw_key]
+
+    aliases = build_contract_aliases(raw_key)
+    for key, val in details_map.items():
+        if key == raw_key or (aliases and build_contract_aliases(key) & aliases):
+            return val
+        num_norm = str((val or {}).get("numero_contrat_norm") or "").strip()
+        if num_norm and (num_norm == raw_key or (aliases and build_contract_aliases(num_norm) & aliases)):
+            return val
+    return None
+
+
+def extract_suravenir_adjustments(suravenir_details: dict[str, Any] | None) -> dict[str, Any]:
+    """Extrait de manière sûre les intérêts nets fonds euros et frais de gestion UC courus Suravenir."""
+    if not isinstance(suravenir_details, dict) or not suravenir_details:
+        return {
+            "has_suravenir_details": False,
+            "interets_fonds_euros": 0.0,
+            "frais_gestion_uc": 0.0,
+            "net_adjustment": 0.0,
+            "fetched_at": None,
+            "euro_supports": [],
+        }
+
+    interets = float(suravenir_details.get("net_interest_amount") or 0.0)
+    frais_uc = float(suravenir_details.get("uc_management_fee") or 0.0)
+    return {
+        "has_suravenir_details": True,
+        "interets_fonds_euros": round(interets, 2),
+        "frais_gestion_uc": round(frais_uc, 2),
+        "net_adjustment": round(interets - frais_uc, 2),
+        "fetched_at": suravenir_details.get("fetched_at"),
+        "euro_supports": suravenir_details.get("euro_supports") or [],
+    }
+
+
+def is_euro_fund_row(type_val: object, support_val: object = "", isin_val: object = "") -> bool:
+    """Détermine si une ligne d'allocation correspond à un fonds en euros."""
+    t_str = str(type_val or "").strip().lower()
+    s_str = str(support_val or "").strip().lower()
+    i_str = str(isin_val or "").strip().upper()
+    return (
+        "euro" in t_str
+        or "fonds euros" in s_str
+        or "actif general" in s_str
+        or i_str.startswith("VIE")
+    )
 
 
 def apply_readable_yaxis(
@@ -54,7 +144,12 @@ def apply_readable_yaxis(
     return False
 
 
-def resolve_payment_source(df_contrat_selected: pd.DataFrame, tri_analysis: dict | None, preferred_source: str) -> dict[str, object]:
+def resolve_payment_source(
+    df_contrat_selected: pd.DataFrame,
+    tri_analysis: dict | None,
+    preferred_source: str,
+    suravenir_details: dict[str, Any] | None = None,
+) -> dict[str, object]:
     def _safe_float(val, default=0.0):
         try:
             if val is None or pd.isna(val):
@@ -66,6 +161,9 @@ def resolve_payment_source(df_contrat_selected: pd.DataFrame, tri_analysis: dict
     gross_csv = _safe_float(df_contrat_selected['Montant total des versements bruts'].iloc[0]) if ('Montant total des versements bruts' in df_contrat_selected.columns and not df_contrat_selected.empty) else 0.0
     net_csv = _safe_float(df_contrat_selected['Montant total des versements nets'].iloc[0]) if ('Montant total des versements nets' in df_contrat_selected.columns and not df_contrat_selected.empty) else 0.0
 
+    adj = extract_suravenir_adjustments(suravenir_details)
+    net_adj = float(adj["net_adjustment"])
+
     gross_pdf = None
     net_pdf = None
     tri_net = None
@@ -73,6 +171,21 @@ def resolve_payment_source(df_contrat_selected: pd.DataFrame, tri_analysis: dict
     if tri_analysis:
         tri_net = tri_analysis.get("tri_net")
         tri_brut = tri_analysis.get("tri_gross")
+        if abs(net_adj) >= 0.005:
+            movements = tri_analysis.get("movements")
+            val_date = tri_analysis.get("valuation_date")
+            val_amount = tri_analysis.get("valuation_amount")
+            if movements is not None and val_date is not None and val_amount is not None:
+                try:
+                    adj_val = float(val_amount) + net_adj
+                    recalc_net = compute_tri_at_valuation(movements, val_date, adj_val, "amount_net")
+                    recalc_brut = compute_tri_at_valuation(movements, val_date, adj_val, "amount_gross")
+                    if recalc_net is not None:
+                        tri_net = recalc_net
+                    if recalc_brut is not None:
+                        tri_brut = recalc_brut
+                except Exception:
+                    pass
         gross_raw = tri_analysis.get("gross_payments_total")
         net_raw = tri_analysis.get("net_payments_total")
         if gross_raw is not None and net_raw is not None and not pd.isna(gross_raw) and not pd.isna(net_raw):
@@ -112,13 +225,40 @@ def resolve_payment_source(df_contrat_selected: pd.DataFrame, tri_analysis: dict
         "fees_rate": fees_rate,
         "tri_net": tri_net,
         "tri_brut": tri_brut,
+        "has_suravenir_details": adj["has_suravenir_details"],
+        "interets_fonds_euros": adj["interets_fonds_euros"],
+        "frais_gestion_uc": adj["frais_gestion_uc"],
+        "net_adjustment": net_adj,
+        "suravenir_fetched_at": adj["fetched_at"],
     }
 
 
-def build_kpi_overrides(df_contrat_selected: pd.DataFrame, source_context: dict[str, object]) -> dict[str, object]:
-    valorisation = float(df_contrat_selected['Valorisation'].iloc[0]) if 'Valorisation' in df_contrat_selected.columns else 0.0
-    date_ouverture_raw = df_contrat_selected['Ouverture'].iloc[0] if 'Ouverture' in df_contrat_selected.columns else None
-    date_val_raw = df_contrat_selected['Date de valorisation'].iloc[0] if 'Date de valorisation' in df_contrat_selected.columns else None
+def build_kpi_overrides(
+    df_contrat_selected: pd.DataFrame,
+    source_context: dict[str, object],
+    suravenir_details: dict[str, Any] | None = None,
+) -> dict[str, object]:
+    valorisation_brute = (
+        float(df_contrat_selected['Valorisation'].iloc[0])
+        if ('Valorisation' in df_contrat_selected.columns and not df_contrat_selected.empty)
+        else 0.0
+    )
+    if suravenir_details is not None:
+        adj = extract_suravenir_adjustments(suravenir_details)
+        has_surav = bool(adj["has_suravenir_details"])
+        interets_eur = float(adj["interets_fonds_euros"])
+        frais_uc = float(adj["frais_gestion_uc"])
+        net_adj = float(adj["net_adjustment"])
+    else:
+        has_surav = bool(source_context.get("has_suravenir_details", False))
+        interets_eur = float(source_context.get("interets_fonds_euros") or 0.0)
+        frais_uc = float(source_context.get("frais_gestion_uc") or 0.0)
+        net_adj = float(source_context.get("net_adjustment") or 0.0)
+
+    valorisation = valorisation_brute + net_adj
+
+    date_ouverture_raw = df_contrat_selected['Ouverture'].iloc[0] if ('Ouverture' in df_contrat_selected.columns and not df_contrat_selected.empty) else None
+    date_val_raw = df_contrat_selected['Date de valorisation'].iloc[0] if ('Date de valorisation' in df_contrat_selected.columns and not df_contrat_selected.empty) else None
     gross_used = float(source_context.get("gross_used") or 0.0)
     net_used = float(source_context.get("net_used") or 0.0)
 
@@ -149,6 +289,16 @@ def build_kpi_overrides(df_contrat_selected: pd.DataFrame, source_context: dict[
     tri_net = source_context.get("tri_net")
     tri_brut = source_context.get("tri_brut")
 
+    def _fmt_signed_eur(val: float) -> str:
+        return f"{val:+,.2f} €".replace(",", " ").replace(".", ",")
+
+    interets_str = _fmt_signed_eur(interets_eur) if has_surav else "N/A"
+    if has_surav:
+        frais_uc_str = _fmt_signed_eur(-abs(frais_uc)) if abs(frais_uc) >= 0.005 else "0,00 €"
+    else:
+        frais_uc_str = "N/A"
+    net_adj_str = _fmt_signed_eur(net_adj) if has_surav else "N/A"
+
     return {
         "tra_str": tra_str,
         "montant_versements_bruts_str": gross_str,
@@ -160,6 +310,17 @@ def build_kpi_overrides(df_contrat_selected: pd.DataFrame, source_context: dict[
         "taux_frais_str": f"{fees_rate * 100:.2f}%".replace(".", ",") if fees_rate is not None else "N/A",
         "tri_net_str": f"{float(tri_net) * 100:.2f}%".replace(".", ",") if tri_net is not None and not pd.isna(tri_net) else "N/A",
         "tri_brut_str": f"{float(tri_brut) * 100:.2f}%".replace(".", ",") if tri_brut is not None and not pd.isna(tri_brut) else "N/A",
+        "valorisation_brute": valorisation_brute,
+        "valorisation_ajustee": valorisation,
+        "valorisation_str": f"{valorisation:,.0f} €".replace(",", " "),
+        "valorisation_brute_str": f"{valorisation_brute:,.0f} €".replace(",", " "),
+        "has_suravenir_details": has_surav,
+        "interets_fonds_euros": interets_eur,
+        "frais_gestion_uc": frais_uc,
+        "net_adjustment": net_adj,
+        "interets_fonds_euros_str": interets_str,
+        "frais_gestion_uc_str": frais_uc_str,
+        "net_adjustment_str": net_adj_str,
     }
 
 
@@ -553,6 +714,7 @@ def build_composition_figures(
 def prepare_portfolio_lines_table(
     df_allocations_client: pd.DataFrame,
     mapping_path: Path | None = None,
+    suravenir_details: dict[str, Any] | None = None,
 ) -> tuple[pd.DataFrame, list[list[str]], list[str] | None, dict[str, Any]]:
     """Prépare le tableau des lignes du portefeuille groupé par type simplifié.
 
@@ -563,11 +725,19 @@ def prepare_portfolio_lines_table(
       - total_row : ligne de total formatée [Type, Nom, ISIN, Encours, Évolution]
       - meta : dictionnaire avec kpis (total_encours, total_pct, n_supports, n_types)
     """
+    adj = extract_suravenir_adjustments(suravenir_details)
     if df_allocations_client is None or df_allocations_client.empty:
         empty_df = pd.DataFrame(
             columns=["Type (simplifié)", "Nom du support", "Code ISIN", "Encours (€)", "Évolution (%)"]
         )
-        return empty_df, [], None, {"total_encours": 0.0, "total_pct": 0.0, "n_supports": 0, "n_types": 0}
+        return empty_df, [], None, {
+            "total_encours": 0.0,
+            "total_pct": 0.0,
+            "n_supports": 0,
+            "n_types": 0,
+            "interets_fonds_euros": adj["interets_fonds_euros"],
+            "frais_gestion_uc": adj["frais_gestion_uc"],
+        }
 
     cfg_path = mapping_path or DEFAULT_MAPPING_PATH
     mapping_simplifie, support_rules = load_typage_config(cfg_path)
@@ -631,6 +801,37 @@ def prepare_portfolio_lines_table(
     else:
         work["pv_eur_clean"] = 0.0
 
+    # Intégration des intérêts nets courus du fonds euros Suravenir
+    interets_eur = float(adj["interets_fonds_euros"])
+    if abs(interets_eur) >= 0.005:
+        is_euro_mask = work.apply(
+            lambda r: is_euro_fund_row(r.get("Type"), r.get("nom_clean"), r.get("isin_clean")),
+            axis=1,
+        ) | (work["type_clean"] == "Fonds euros")
+        if is_euro_mask.any():
+            euro_map = {
+                str(s.get("isin_code") or "").strip().upper(): float(s.get("net_interests") or 0.0)
+                for s in (adj["euro_supports"] or [])
+                if str(s.get("isin_code") or "").strip()
+            }
+            euro_indices = work.index[is_euro_mask]
+            matched_all = bool(euro_map) and all(
+                str(work.at[idx, "isin_clean"]).strip().upper() in euro_map
+                for idx in euro_indices
+            )
+            tot_euro_enc = float(work.loc[euro_indices, "encours_clean"].sum())
+            for idx in euro_indices:
+                enc_base = float(work.at[idx, "encours_clean"])
+                if matched_all:
+                    net_int = euro_map[str(work.at[idx, "isin_clean"]).strip().upper()]
+                elif tot_euro_enc > 0:
+                    net_int = interets_eur * (enc_base / tot_euro_enc)
+                else:
+                    net_int = interets_eur / len(euro_indices)
+                work.at[idx, "pv_eur_clean"] = round(net_int, 2)
+                work.at[idx, "pct_clean"] = (net_int / enc_base) * 100.0 if enc_base > 0 else 0.0
+                work.at[idx, "encours_clean"] = enc_base + net_int
+
     # Groupement : on ordonne les catégories par leur encours total décroissant,
     # puis à l'intérieur de chaque catégorie par encours décroissant
     type_totals = work.groupby("type_clean")["encours_clean"].sum().to_dict()
@@ -688,6 +889,8 @@ def prepare_portfolio_lines_table(
         "total_pct": total_pct,
         "n_supports": n_supports,
         "n_types": n_types,
+        "interets_fonds_euros": interets_eur,
+        "frais_gestion_uc": float(adj["frais_gestion_uc"]),
     }
 
     return df_display, rows, total_row, meta
@@ -701,6 +904,7 @@ def build_contract_waterfall_figure(
     source_context: dict[str, object],
     add_reduction_ir: bool | None = None,
     ir_num: float = 0.30,
+    suravenir_details: dict[str, Any] | None = None,
 ) -> go.Figure | None:
     """Construit le waterfall de performance du contrat (avec avantage fiscal 30% auto pour les PER)."""
     if df_contrat_selected is None or df_contrat_selected.empty or df_allocations_all is None:
@@ -718,7 +922,11 @@ def build_contract_waterfall_figure(
         effective_ir = float(ir_num) if effective_add_ir else 0.0
 
     df_contrats = df_contrats_all.copy()
-    df_summary_allocations = df_allocations_all[~df_allocations_all['Type'].isin(["Fonds en Euros"])].copy()
+    is_euro_alloc = df_allocations_all.apply(
+        lambda r: is_euro_fund_row(r.get('Type'), r.get('Support'), r.get('Code ISIN')),
+        axis=1,
+    )
+    df_summary_allocations = df_allocations_all[~is_euro_alloc].copy()
     df_summary_allocations['+/- value (en €)'] = pd.to_numeric(
         df_summary_allocations['+/- value (en €)'], errors='coerce'
     ).fillna(0.0)
@@ -790,8 +998,21 @@ def build_contract_waterfall_figure(
                 - df_contrats_upd.loc[mask_contrat, 'Performance allocation']
             )
 
+    if suravenir_details is not None:
+        adj = extract_suravenir_adjustments(suravenir_details)
+        interets_eur = float(adj["interets_fonds_euros"])
+        frais_uc = float(adj["frais_gestion_uc"])
+    else:
+        interets_eur = float(source_context.get("interets_fonds_euros") or 0.0)
+        frais_uc = float(source_context.get("frais_gestion_uc") or 0.0)
+
     df_client_waterfall, measure = generate_contrats_waterfall(
-        df_contrats_upd, contrat_num, effective_add_ir, effective_ir
+        df_contrats_upd,
+        contrat_num,
+        effective_add_ir,
+        effective_ir,
+        interets_fonds_euros=interets_eur,
+        frais_gestion_uc=frais_uc,
     )
     if df_client_waterfall.empty:
         return None
@@ -820,6 +1041,7 @@ def build_contract_waterfall_figure(
 def build_allocation_waterfall_figure(
     df_allocations_all: pd.DataFrame,
     contrat_num: str,
+    suravenir_details: dict[str, Any] | None = None,
 ) -> go.Figure | None:
     """Construit le waterfall de performance de l'allocation par support."""
     if df_allocations_all is None or df_allocations_all.empty:
@@ -829,7 +1051,11 @@ def build_allocation_waterfall_figure(
     if df_alloc_ctr.empty:
         return None
 
-    df_allocations_waterfall = generate_allocations_waterfall(df_allocations_all.copy(), contrat_num)
+    df_allocations_waterfall = generate_allocations_waterfall(
+        df_allocations_all.copy(),
+        contrat_num,
+        suravenir_details=suravenir_details,
+    )
     if df_allocations_waterfall.empty:
         return None
 

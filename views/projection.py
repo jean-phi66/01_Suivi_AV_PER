@@ -1,5 +1,6 @@
 from pathlib import Path
 import datetime
+import importlib
 import io
 import os
 import sys
@@ -22,7 +23,15 @@ from projection_helpers import (
     build_projection_fee_comparison_figure,
     generate_projection_pptx,
 )
-from tri_integration import load_tri_analyses, match_tri_analyses_to_contracts, pdf_dir_signature
+import pdf_tri_analysis as _pdf_tri_analysis
+_pdf_tri_analysis = importlib.reload(_pdf_tri_analysis)
+
+import tri_integration as _tri_integration
+_tri_integration = importlib.reload(_tri_integration)
+
+load_tri_analyses = _tri_integration.load_tri_analyses
+match_tri_analyses_to_contracts = _tri_integration.match_tri_analyses_to_contracts
+pdf_dir_signature = _tri_integration.pdf_dir_signature
 
 
 @st.cache_resource(show_spinner=False)

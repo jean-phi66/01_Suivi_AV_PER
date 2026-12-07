@@ -36,14 +36,20 @@ def normalize_person_name(value: object) -> str:
     return " ".join(tokens)
 
 
+PDF_PARSER_VERSION = "pdftotext_layout_v2"
+
+
 def pdf_dir_signature(pdf_dir: str | Path = DEFAULT_PDF_DIR) -> tuple:
-    """Signature (nom, date de modification, taille) des PDF du repertoire, utilisee comme cle de cache
+    """Signature (version, nom, date de modification, taille) des PDF du repertoire, utilisee comme cle de cache
     afin que l'analyse soit recalculee automatiquement des qu'un releve est ajoute ou remplace."""
     directory = Path(pdf_dir)
     if not directory.exists():
-        return ()
-    return tuple(
-        sorted((p.name, p.stat().st_mtime_ns, p.stat().st_size) for p in directory.glob("*.pdf"))
+        return (PDF_PARSER_VERSION,)
+    return (
+        PDF_PARSER_VERSION,
+        tuple(
+            sorted((p.name, p.stat().st_mtime_ns, p.stat().st_size) for p in directory.glob("*.pdf"))
+        ),
     )
 
 

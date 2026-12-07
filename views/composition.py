@@ -7,7 +7,11 @@ import pandas as pd
 import plotly.express as px
 
 from analyse_SRI import generate_fig_SRI
-from reporting_helpers import build_composition_figures, prepare_portfolio_lines_table
+from reporting_helpers import (
+    build_composition_figures,
+    get_suravenir_details_for_contract,
+    prepare_portfolio_lines_table,
+)
 
 st.title("Analyse de l'allocation")
 
@@ -42,12 +46,16 @@ with col_typologie_simplifiee:
 if fig_supports is not None:
     st.plotly_chart(fig_supports, use_container_width=False)
     
+contrat_num_sel = str(df_contrat_selected['N° de contrat'].iloc[0]) if not df_contrat_selected.empty else ""
+suravenir_details = get_suravenir_details_for_contract(contrat_num_sel)
+
 # Tableau des lignes du portefeuille groupé par type (simplifié)
 st.subheader("Détail des lignes du portefeuille")
 
 df_portfolio_lines, _, _, meta_lines = prepare_portfolio_lines_table(
     df_allocations_client,
     mapping_path=MAPPING_PATH,
+    suravenir_details=suravenir_details,
 )
 
 if not df_portfolio_lines.empty:
@@ -92,6 +100,10 @@ if not df_portfolio_lines.empty:
         use_container_width=True,
         hide_index=True,
     )
+    if abs(float(meta_lines.get("interets_fonds_euros", 0.0) or 0.0)) >= 0.005:
+        int_val = float(meta_lines["interets_fonds_euros"])
+        int_str = f"{int_val:+,.2f} €".replace(",", " ").replace(".", ",")
+        st.caption(f"La ligne Fonds euros intègre {int_str} d'intérêts nets courus Suravenir.")
 else:
     st.info("Aucune ligne de portefeuille disponible pour ce contrat.")
 

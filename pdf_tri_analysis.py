@@ -4,6 +4,8 @@ from dataclasses import dataclass
 from pathlib import Path
 import math
 import re
+import shutil
+import subprocess
 
 import pandas as pd
 import PyPDF2
@@ -56,7 +58,46 @@ def parse_french_amount(raw_value: str | None) -> float:
 
 def _extract_text(pdf_path: Path) -> str:
     reader = PyPDF2.PdfReader(str(pdf_path))
-    return "\n".join((page.extract_text() or "") for page in reader.pages)
+    text = "\n".join((page.extract_text() or "") for page in reader.pages)
+    if DATE_PATTERN.search(text) and MOVEMENTS_SECTION_PATTERN.search(text):
+        return text
+
+    pdftotext_bin = shutil.which("pdftotext")
+    if pdftotext_bin:
+        try:
+            res = subprocess.run(
+                [pdftotext_bin, "-layout", str(pdf_path), "-"],
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=20,
+            )
+            lines = [" ".join(line.split()) for line in res.stdout.splitlines()]
+            layout_text = "\n".join(line for line in lines if line)
+            if layout_text:
+                return layout_text
+        except Exception:
+            pass
+
+    try:
+        import pypdf
+
+        pypdf_reader = pypdf.PdfReader(str(pdf_path))
+        layout_pages = []
+        for page in pypdf_reader.pages:
+            try:
+                pg_txt = page.extract_text(extraction_mode="layout") or ""
+            except TypeError:
+                pg_txt = page.extract_text() or ""
+            lines = [" ".join(line.split()) for line in pg_txt.splitlines()]
+            layout_pages.append("\n".join(line for line in lines if line))
+        fallback_text = "\n".join(p for p in layout_pages if p)
+        if fallback_text:
+            return fallback_text
+    except Exception:
+        pass
+
+    return text
 
 
 def _extract_match(pattern: re.Pattern[str], text: str, group: int = 1, default: str = "") -> str:

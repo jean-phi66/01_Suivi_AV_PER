@@ -18,6 +18,7 @@ from proxeema_client import (
     extract_portfolio_funds_from_exports,
     fetch_and_save_proxeema_exports,
     fetch_and_save_quantalys_top10_csv,
+    fetch_and_save_suravenir_details,
     fetch_and_save_suravenir_pdfs,
     load_proxeema_credentials,
     load_suravenir_credentials,
@@ -175,11 +176,18 @@ with col_opt2:
         help="Déplace les anciens fichiers PDF du contrat (y compris les doublons (1), (2)...) vers old/04_Opérations/.",
     )
 
-fetch_surav_clicked = st.button(
-    "📄 Récupérer les éditions de situation de tous les contrats Suravenir (PDF)",
-    type="primary",
-    use_container_width=True,
-)
+col_btn_s1, col_btn_s2 = st.columns(2)
+with col_btn_s1:
+    fetch_surav_clicked = st.button(
+        "📄 Récupérer les éditions de situation de tous les contrats Suravenir (PDF + intérêts fonds €)",
+        type="primary",
+        use_container_width=True,
+    )
+with col_btn_s2:
+    fetch_surav_details_clicked = st.button(
+        "💰 Récupérer uniquement les intérêts fonds € & frais UC Suravenir (rapide)",
+        use_container_width=True,
+    )
 
 if fetch_surav_clicked:
     try:
@@ -192,7 +200,7 @@ if fetch_surav_clicked:
                 prox_token = authenticate_proxeema(username, password)
                 st.write("✅ Liste des contrats récupérée depuis Proxeema.")
 
-            st.write("🔐 Authentification sur Oriadys Suravenir (Liferay + OAuth2 PKCE) et téléchargement des PDF...")
+            st.write("🔐 Authentification sur Oriadys Suravenir (Liferay + OAuth2 PKCE) et téléchargement des PDF + caractéristiques...")
             progress_bar = st.progress(0.0, text="Initialisation du téléchargement des PDF Suravenir...")
             progress_label = st.empty()
 
@@ -209,6 +217,7 @@ if fetch_surav_clicked:
                 complete_situation=complete_situation,
                 archive_previous=archive_pdf_prev,
                 progress_callback=_on_progress,
+                fetch_details=True,
             )
             progress_bar.progress(1.0, text="Téléchargement terminé !")
             progress_label.empty()
@@ -227,9 +236,12 @@ if fetch_surav_clicked:
 
         if surav_result["downloaded"]:
             total_kb = sum(d["size_bytes"] for d in surav_result["downloaded"]) / 1024
+            details_cnt = surav_result.get("details_count", 0)
+            details_name = surav_result["details_path"].name if surav_result.get("details_path") else "suravenir_contract_details.json"
             st.success(
                 f"✅ **{len(surav_result['downloaded'])} / {surav_result['total']}** éditions de situation PDF "
-                f"téléchargées dans `{surav_result['pdf_dir']}` ({total_kb:.1f} Ko au total)."
+                f"téléchargées dans `{surav_result['pdf_dir']}` ({total_kb:.1f} Ko au total).\n\n"
+                f"💰 Caractéristiques financières (intérêts fonds € + frais UC) enregistrées pour **{details_cnt}** contrat(s) dans `{details_name}`."
             )
             with st.expander(f"Voir le détail des {len(surav_result['downloaded'])} contrats téléchargés"):
                 df_dl = pd.DataFrame(
@@ -240,6 +252,8 @@ if fetch_surav_clicked:
                             "Produit": d["produit"],
                             "Fichier PDF": d["file_name"],
                             "Taille (Ko)": round(d["size_bytes"] / 1024, 1),
+                            "Intérêts nets fonds €": d.get("net_interest_amount"),
+                            "Frais UC courus": d.get("uc_management_fee"),
                         }
                         for d in surav_result["downloaded"]
                     ]
@@ -250,8 +264,79 @@ if fetch_surav_clicked:
             st.warning(f"⚠️ {len(surav_result['errors'])} contrat(s) n'ont pas pu être téléchargés :")
             st.dataframe(pd.DataFrame(surav_result["errors"]), use_container_width=True, hide_index=True)
 
+        if surav_result.get("details_errors"):
+            st.warning(f"⚠️ {len(surav_result['details_errors'])} contrat(s) ont eu une erreur sur les caractéristiques :")
+            st.dataframe(pd.DataFrame(surav_result["details_errors"]), use_container_width=True, hide_index=True)
+
     except Exception as exc:
         st.error(f"Échec de la récupération des éditions Suravenir : {exc}")
+
+if fetch_surav_details_clicked:
+    try:
+        with st.status("Synchronisation rapide des intérêts fonds € et frais UC Suravenir...", expanded=True) as sd_status:
+            if manual_token and manual_token.strip():
+                st.write("🔑 Utilisation du jeton Bearer Proxeema fourni manuellement...")
+                prox_token = manual_token.strip()
+            else:
+                st.write("🔐 Authentification sur Proxeema pour lister les contrats Suravenir...")
+                prox_token = authenticate_proxeema(username, password)
+                st.write("✅ Liste des contrats récupérée.")
+
+            st.write("🔐 Authentification sur Oriadys Suravenir et lecture de l'onglet Caractéristiques...")
+            progress_bar_d = st.progress(0.0, text="Initialisation...")
+            progress_label_d = st.empty()
+
+            def _on_progress_d(idx: int, total: int, num_contrat: str, titulaire: str):
+                frac = idx / max(total, 1)
+                progress_bar_d.progress(frac, text=f"{idx}/{total} — {num_contrat}")
+                progress_label_d.markdown(f"[{idx}/{total}] Lecture du contrat **{num_contrat}** ({titulaire})...")
+
+            det_result = fetch_and_save_suravenir_details(
+                proxeema_token=prox_token,
+                suravenir_username=surav_username,
+                suravenir_password=surav_password,
+                progress_callback=_on_progress_d,
+            )
+            progress_bar_d.progress(1.0, text="Synchronisation terminée !")
+            progress_label_d.empty()
+
+            st.cache_resource.clear()
+            st.cache_data.clear()
+
+            nb_ok_d = len(det_result["details"])
+            nb_err_d = len(det_result["errors"])
+            nb_tot_d = det_result["total"]
+            sd_status.update(
+                label=f"Caractéristiques Suravenir synchronisées : {nb_ok_d}/{nb_tot_d} contrats",
+                state="complete" if nb_err_d == 0 else "error",
+            )
+
+        if det_result["details"]:
+            st.success(
+                f"✅ **{len(det_result['details'])} / {det_result['total']}** contrats synchronisés dans `{det_result['details_path'].name}`."
+            )
+            with st.expander(f"Voir les intérêts fonds € et frais UC des {len(det_result['details'])} contrats"):
+                df_det = pd.DataFrame(
+                    [
+                        {
+                            "N° de contrat": d["numero_contrat"],
+                            "Titulaire": d.get("titulaire", ""),
+                            "Produit": d.get("produit", ""),
+                            "Solde (€)": d.get("estimated_balance"),
+                            "Intérêts nets fonds € (€)": d.get("net_interest_amount"),
+                            "Frais UC courus (€)": d.get("uc_management_fee"),
+                            "Ajustement net (€)": d.get("net_adjustment"),
+                        }
+                        for d in det_result["details"]
+                    ]
+                )
+                st.dataframe(df_det, use_container_width=True, hide_index=True)
+
+        if det_result["errors"]:
+            st.warning(f"⚠️ {len(det_result['errors'])} contrat(s) en erreur :")
+            st.dataframe(pd.DataFrame(det_result["errors"]), use_container_width=True, hide_index=True)
+    except Exception as exc:
+        st.error(f"Échec de la récupération des caractéristiques Suravenir : {exc}")
 
 st.divider()
 st.subheader("Quantalys Optimiz-Portfolio (Historique de performance des fonds)")

@@ -26,6 +26,8 @@ from pdf_tri_analysis import DEFAULT_PDF_DIR
 
 PROXEEMA_VAULT_PATH = GEMINI_SECRET_DIR / "proxeema_credentials.enc"
 SURAVENIR_VAULT_PATH = GEMINI_SECRET_DIR / "suravenir_credentials.enc"
+SURAVENIR_DETAILS_FILENAME = "suravenir_contract_details.json"
+SURAVENIR_DETAILS_PATH = Path(DEFAULT_PDF_DIR) / SURAVENIR_DETAILS_FILENAME
 
 CAS_AUTHORIZE_URL = "https://reseau.prodemial.fr/cas/oauth2.0/authorize"
 CAS_CLIENT_ID = "AVHk0axUd7.prod.box"
@@ -724,6 +726,106 @@ def download_suravenir_contract_pdf(
     return content
 
 
+def _normalize_suravenir_contract_key(contract_reference: str) -> str:
+    """Normalise un numéro de contrat Suravenir en retirant son préfixe produit éventuel (ex: '9E 270766652' -> '270766652')."""
+    s = str(contract_reference or "").strip()
+    return re.sub(r"^[A-Z0-9]{1,4}\s+(?=\d{6,}$)", "", s)
+
+
+def fetch_suravenir_contract_details(
+    oriadys_ctx: dict,
+    contract_reference: str,
+    timeout: int = 30,
+) -> dict:
+    """
+    Récupère les caractéristiques financières d'un contrat Suravenir depuis l'API REST Oriadys
+    (`/o/arkea-rest-endpoint-contract-life/v1.0/contract-details/{contractReference}`),
+    notamment les intérêts nets des fonds euros (`netInterestAmount`) et les frais de gestion UC (`ucManagementFee`).
+    """
+    portal_url = oriadys_ctx["portal_url"]
+    ref_clean = contract_reference.strip()
+    ref_encoded = urllib.parse.quote(ref_clean, safe="")
+    details_url = f"{portal_url}/o/arkea-rest-endpoint-contract-life/v1.0/contract-details/{ref_encoded}"
+    headers = {
+        "Authorization": f"Bearer {oriadys_ctx['access_token']}",
+        "Accept": "application/json",
+        "GROUP_ID": str(oriadys_ctx["group_id"]),
+        "PAGE_LAYOUT_ID": str(oriadys_ctx["plid"]),
+    }
+    params = {"partnerCode": str(oriadys_ctx["partner_code"])}
+    sess: requests.Session = oriadys_ctx["session"]
+    resp = sess.get(details_url, headers=headers, params=params, timeout=timeout)
+
+    if resp.status_code == 401 and oriadys_ctx.get("username") and oriadys_ctx.get("password"):
+        refreshed = authenticate_oriadys_suravenir(
+            oriadys_ctx["username"], oriadys_ctx["password"], timeout=timeout
+        )
+        oriadys_ctx.update(refreshed)
+        headers["Authorization"] = f"Bearer {oriadys_ctx['access_token']}"
+        resp = oriadys_ctx["session"].get(details_url, headers=headers, params=params, timeout=timeout)
+
+    resp.raise_for_status()
+    data = resp.json()
+
+    net_interest = float(data.get("netInterestAmount") or 0.0)
+    uc_fee = float(data.get("ucManagementFee") or 0.0)
+    euro_supports = []
+    for sup in data.get("contractSupports") or []:
+        if str(sup.get("supportTypeCode") or "").strip().upper() == "F":
+            pend = float(sup.get("pendingInterests") or 0.0)
+            mgmt = float(sup.get("managementFee") or 0.0)
+            euro_supports.append(
+                {
+                    "isin_code": str(sup.get("isinCode") or "").strip(),
+                    "support_label": str(sup.get("supportLabel") or "").strip(),
+                    "estimate_balance": round(float(sup.get("estimateBalance") or 0.0), 2),
+                    "pending_interests": round(pend, 2),
+                    "management_fee": round(mgmt, 2),
+                    "net_interests": round(pend - mgmt, 2),
+                }
+            )
+
+    return {
+        "numero_contrat": ref_clean,
+        "numero_contrat_norm": _normalize_suravenir_contract_key(ref_clean),
+        "net_interest_amount": round(net_interest, 2),
+        "uc_management_fee": round(uc_fee, 2),
+        "net_adjustment": round(net_interest - uc_fee, 2),
+        "estimated_balance": round(float(data.get("estimatedBalance") or 0.0), 2),
+        "contract_performance_pct": data.get("contractPerformance"),
+        "contract_performance_amount": data.get("contractPerformanceAmount"),
+        "euro_supports": euro_supports,
+        "fetched_at": datetime.now().isoformat(timespec="seconds"),
+    }
+
+
+def _save_suravenir_details_store(
+    details_by_key: dict[str, dict],
+    details_path: Path = SURAVENIR_DETAILS_PATH,
+) -> Path:
+    """Enregistre ou fusionne les caractéristiques Suravenir dans un fichier JSON local."""
+    details_path.parent.mkdir(parents=True, exist_ok=True)
+    existing_contracts: dict[str, dict] = {}
+    if details_path.exists():
+        try:
+            payload = json.loads(details_path.read_text(encoding="utf-8"))
+            if isinstance(payload, dict) and isinstance(payload.get("contracts"), dict):
+                existing_contracts = payload["contracts"]
+        except (OSError, ValueError, json.JSONDecodeError):
+            existing_contracts = {}
+
+    existing_contracts.update(details_by_key)
+    out_payload = {
+        "updated_at": datetime.now().isoformat(timespec="seconds"),
+        "contracts": existing_contracts,
+    }
+    details_path.write_text(
+        json.dumps(out_payload, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    return details_path
+
+
 def _archive_contract_existing_pdfs(pdf_dir: Path, old_pdf_dir: Path, file_stem: str):
     """
     Déplace vers 00_Exports/old/04_Opérations/ tout ancien PDF correspondant au même contrat
@@ -745,10 +847,12 @@ def fetch_and_save_suravenir_pdfs(
     archive_previous: bool = True,
     selected_contract_numbers: list[str] | None = None,
     progress_callback=None,
+    fetch_details: bool = True,
 ) -> dict:
     """
     Récupère la liste des contrats Suravenir via Proxeema, s'authentifie sur Oriadys Suravenir,
-    et télécharge l'édition de situation PDF de chaque contrat dans `00_Exports/04_Opérations/`.
+    et télécharge l'édition de situation PDF de chaque contrat dans `00_Exports/04_Opérations/`,
+    ainsi que les caractéristiques financières (`netInterestAmount`, `ucManagementFee`) dans `suravenir_contract_details.json`.
     """
     contracts = fetch_suravenir_contracts_from_proxeema(proxeema_token)
     if selected_contract_numbers is not None:
@@ -761,6 +865,9 @@ def fetch_and_save_suravenir_pdfs(
             "downloaded": [],
             "errors": [],
             "pdf_dir": Path(DEFAULT_PDF_DIR),
+            "details_count": 0,
+            "details_path": SURAVENIR_DETAILS_PATH,
+            "details_errors": [],
         }
 
     oriadys_ctx = authenticate_oriadys_suravenir(suravenir_username, suravenir_password)
@@ -771,6 +878,8 @@ def fetch_and_save_suravenir_pdfs(
 
     downloaded: list[dict] = []
     errors: list[dict] = []
+    details_by_key: dict[str, dict] = {}
+    details_errors: list[dict] = []
     total = len(contracts)
 
     for idx, contract in enumerate(contracts, start=1):
@@ -779,6 +888,23 @@ def fetch_and_save_suravenir_pdfs(
         titulaire = contract.get("titulaire") or ""
         if progress_callback:
             progress_callback(idx, total, num, titulaire)
+
+        detail_data: dict | None = None
+        if fetch_details:
+            try:
+                detail_data = fetch_suravenir_contract_details(oriadys_ctx, contract_reference=num)
+                detail_data["titulaire"] = titulaire
+                detail_data["produit"] = contract.get("produit", "")
+                norm_key = detail_data["numero_contrat_norm"] or num.strip()
+                details_by_key[norm_key] = detail_data
+            except Exception as exc:
+                details_errors.append(
+                    {
+                        "numero_contrat": num,
+                        "titulaire": titulaire,
+                        "error": str(exc),
+                    }
+                )
 
         if not ext_id:
             errors.append(
@@ -813,6 +939,8 @@ def fetch_and_save_suravenir_pdfs(
                     "file_name": file_name,
                     "file_path": file_path,
                     "size_bytes": len(pdf_bytes),
+                    "net_interest_amount": detail_data.get("net_interest_amount") if detail_data else None,
+                    "uc_management_fee": detail_data.get("uc_management_fee") if detail_data else None,
                 }
             )
         except Exception as exc:
@@ -824,11 +952,83 @@ def fetch_and_save_suravenir_pdfs(
                 }
             )
 
+    details_path = SURAVENIR_DETAILS_PATH
+    if details_by_key:
+        details_path = _save_suravenir_details_store(details_by_key, details_path=SURAVENIR_DETAILS_PATH)
+
     return {
         "total": total,
         "downloaded": downloaded,
         "errors": errors,
         "pdf_dir": pdf_dir,
+        "details_count": len(details_by_key),
+        "details_path": details_path,
+        "details_errors": details_errors,
+    }
+
+
+def fetch_and_save_suravenir_details(
+    proxeema_token: str,
+    suravenir_username: str,
+    suravenir_password: str,
+    selected_contract_numbers: list[str] | None = None,
+    progress_callback=None,
+) -> dict:
+    """
+    Récupère rapidement les caractéristiques financières (intérêts nets fonds euros et frais UC courus)
+    de tous les contrats Suravenir via Oriadys et les enregistre dans `suravenir_contract_details.json`.
+    """
+    contracts = fetch_suravenir_contracts_from_proxeema(proxeema_token)
+    if selected_contract_numbers is not None:
+        selected_set = {c.strip() for c in selected_contract_numbers}
+        contracts = [c for c in contracts if c["numero_contrat"] in selected_set]
+
+    if not contracts:
+        return {
+            "total": 0,
+            "details": [],
+            "errors": [],
+            "details_path": SURAVENIR_DETAILS_PATH,
+        }
+
+    oriadys_ctx = authenticate_oriadys_suravenir(suravenir_username, suravenir_password)
+
+    details_by_key: dict[str, dict] = {}
+    details_list: list[dict] = []
+    errors: list[dict] = []
+    total = len(contracts)
+
+    for idx, contract in enumerate(contracts, start=1):
+        num = contract["numero_contrat"]
+        titulaire = contract.get("titulaire") or ""
+        if progress_callback:
+            progress_callback(idx, total, num, titulaire)
+
+        try:
+            detail_data = fetch_suravenir_contract_details(oriadys_ctx, contract_reference=num)
+            detail_data["titulaire"] = titulaire
+            detail_data["produit"] = contract.get("produit", "")
+            norm_key = detail_data["numero_contrat_norm"] or num.strip()
+            details_by_key[norm_key] = detail_data
+            details_list.append(detail_data)
+        except Exception as exc:
+            errors.append(
+                {
+                    "numero_contrat": num,
+                    "titulaire": titulaire,
+                    "error": str(exc),
+                }
+            )
+
+    details_path = SURAVENIR_DETAILS_PATH
+    if details_by_key:
+        details_path = _save_suravenir_details_store(details_by_key, details_path=SURAVENIR_DETAILS_PATH)
+
+    return {
+        "total": total,
+        "details": details_list,
+        "errors": errors,
+        "details_path": details_path,
     }
 
 

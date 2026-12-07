@@ -9,19 +9,32 @@ from streamlit import session_state as ss
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import pptx_report_generator as _pptx_report_generator
-_pptx_report_generator = importlib.reload(_pptx_report_generator)
+import pdf_tri_analysis as _pdf_tri_analysis
+_pdf_tri_analysis = importlib.reload(_pdf_tri_analysis)
+
+import tri_integration as _tri_integration
+_tri_integration = importlib.reload(_tri_integration)
+
+import waterfall_graphs as _waterfall_graphs
+_waterfall_graphs = importlib.reload(_waterfall_graphs)
 
 import reporting_helpers as _reporting_helpers
 _reporting_helpers = importlib.reload(_reporting_helpers)
+
+import pptx_report_generator as _pptx_report_generator
+_pptx_report_generator = importlib.reload(_pptx_report_generator)
 
 build_batch_pptx_targets = _pptx_report_generator.build_batch_pptx_targets
 build_contract_pptx_context = _pptx_report_generator.build_contract_pptx_context
 generate_batch_contract_pptx = _pptx_report_generator.generate_batch_contract_pptx
 generate_contract_pptx = _pptx_report_generator.generate_contract_pptx
 sanitize_pptx_filename = _pptx_report_generator.sanitize_pptx_filename
-from reporting_helpers import load_latest_fund_perf_file, prepare_portfolio_lines_table
-from tri_integration import load_tri_analyses, match_tri_analyses_to_contracts, pdf_dir_signature
+load_latest_fund_perf_file = _reporting_helpers.load_latest_fund_perf_file
+prepare_portfolio_lines_table = _reporting_helpers.prepare_portfolio_lines_table
+suravenir_details_signature = _reporting_helpers.suravenir_details_signature
+load_tri_analyses = _tri_integration.load_tri_analyses
+match_tri_analyses_to_contracts = _tri_integration.match_tri_analyses_to_contracts
+pdf_dir_signature = _tri_integration.pdf_dir_signature
 
 
 @st.cache_resource(show_spinner=False)
@@ -226,9 +239,10 @@ if export_mode == "Contrat unique":
         st.warning(f"{len(ctx['missing_funds_labels'])} support(s) sans historique dans le fichier fonds : {labels_preview}{suffix}")
 
     classes_count = len(ctx["figures_by_class"])
+    classes_2ans_count = len(ctx.get("figures_by_class_2ans") or [])
     has_proj_8 = 1 if ctx.get("fig_projection_8ans") is not None else 0
     has_proj_2 = 1 if ctx.get("fig_projection_2ans") is not None else 0
-    total_slides = 10 + classes_count + has_proj_8 + has_proj_2
+    total_slides = 10 + classes_count + classes_2ans_count + has_proj_8 + has_proj_2
 
     curr_n = 4
     proj_2_desc = ""
@@ -248,6 +262,13 @@ if export_mode == "Contrat unique":
         curr_n += classes_count
     else:
         cls_desc = ""
+
+    if classes_2ans_count:
+        cls_2ans_range = f"{curr_n + 1}-{curr_n + classes_2ans_count}" if classes_2ans_count > 1 else f"{curr_n + 1}"
+        cls_2ans_desc = f"{cls_2ans_range}) Annexe : Évolution des fonds sur 2 ans ({classes_2ans_count} classe(s)), "
+        curr_n += classes_2ans_count
+    else:
+        cls_2ans_desc = ""
 
     proj_8_desc = ""
     if has_proj_8:
@@ -273,6 +294,7 @@ if export_mode == "Contrat unique":
         f"{sep_num}) Séparateur « Annexes », "
         f"{funds_all_num}) Annexe : Évolution des fonds (base 100), "
         f"{cls_desc}"
+        f"{cls_2ans_desc}"
         f"{proj_8_desc}"
         f"{ops_num}) Annexe : Détail des versements et arbitrages, "
         f"{wf_c_num}) Annexe : Waterfall contrat{' (avec IR 30 %)' if ctx['is_per'] else ''}, "
@@ -280,7 +302,7 @@ if export_mode == "Contrat unique":
         f"{back_cover_num}) 4ème de couverture (Clôture)."
     )
 
-    PPTX_LAYOUT_VERSION = "2026-11-14_v4_standard_15slides"
+    PPTX_LAYOUT_VERSION = "2026-12-07_v7_pdf_parser_fix"
     state_signature = (
         PPTX_LAYOUT_VERSION,
         str(selected_client),
@@ -290,6 +312,8 @@ if export_mode == "Contrat unique":
         str(date_fin),
         show_versements,
         show_arbitrages,
+        suravenir_details_signature(),
+        pdf_dir_signature(),
     )
 
     if st.button("Générer le bilan PowerPoint (.pptx)", type="primary", key="btn_generate_pptx"):
@@ -307,10 +331,12 @@ if export_mode == "Contrat unique":
                 fig_evol=ctx["fig_evol"],
                 fig_projection_8ans=ctx.get("fig_projection_8ans"),
                 fig_projection_2ans=ctx.get("fig_projection_2ans"),
+                figures_by_class_2ans=ctx.get("figures_by_class_2ans"),
                 df_allocations_client=ctx.get("df_allocations_client"),
                 kpis=ctx["kpis"],
                 is_per=ctx["is_per"],
                 tri_analysis=ctx["tri_analysis"],
+                suravenir_details=ctx.get("suravenir_details"),
             )
             ss["pptx_generated_bytes"] = pptx_bytes
             ss["pptx_generated_signature"] = state_signature
@@ -334,12 +360,13 @@ if export_mode == "Contrat unique":
             "4. Projection 2 ans",
             "5. Séparateur Annexes",
             "6. Fonds (global & classes)",
-            "7. Projection 8 ans",
-            "8. Opérations (flux)",
-            "9. Waterfalls",
-            "10. 4ème de couverture",
+            "7. Fonds sur 2 ans (classes)",
+            "8. Projection 8 ans",
+            "9. Opérations (flux)",
+            "10. Waterfalls",
+            "11. 4ème de couverture",
         ]
-        t0, t1, t2, t3, t4, t5, t6, t7, t8, t9 = st.tabs(tab_names)
+        t0, t1, t2, t3, t4, t5, t6, t7, t8, t9, t10 = st.tabs(tab_names)
         with t0:
             c_left, c_right = st.columns(2)
             with c_left:
@@ -349,7 +376,10 @@ if export_mode == "Contrat unique":
                 if ctx["fig_supports"] is not None:
                     st.plotly_chart(ctx["fig_supports"], use_container_width=True)
         with t1:
-            df_lines_prev, _, _, meta_prev = prepare_portfolio_lines_table(ctx.get("df_allocations_client"))
+            df_lines_prev, _, _, meta_prev = prepare_portfolio_lines_table(
+                ctx.get("df_allocations_client"),
+                suravenir_details=ctx.get("suravenir_details"),
+            )
             if not df_lines_prev.empty:
                 def _hl_prev_row(row):
                     val = row.get("Évolution (%)", 0.0)
@@ -413,12 +443,20 @@ if export_mode == "Contrat unique":
             for _, fig_cls in ctx["figures_by_class"]:
                 st.plotly_chart(fig_cls, use_container_width=True)
         with t6:
+            figs_2a = ctx.get("figures_by_class_2ans") or []
+            if figs_2a:
+                st.subheader("Annexe : Évolution des fonds par catégorie d'actifs (Horizon 2 ans)")
+                for _, fig_cls_2a in figs_2a:
+                    st.plotly_chart(fig_cls_2a, use_container_width=True)
+            else:
+                st.info("Aucun historique sur 2 ans disponible pour les fonds du contrat.")
+        with t7:
             if ctx.get("fig_projection_8ans") is not None:
                 st.subheader("Annexe : Plan de projection à long terme (Horizon 8 ans)")
                 st.plotly_chart(ctx["fig_projection_8ans"], use_container_width=True)
             else:
                 st.info("Aucun plan de projection à 8 ans disponible pour ce contrat.")
-        with t7:
+        with t8:
             ops_meta = ctx.get("ops_meta") or {}
             st.subheader("Annexe : Détail des opérations")
             c_v, c_a = st.columns(2)
@@ -438,14 +476,14 @@ if export_mode == "Contrat unique":
                     st.info("Aucun arbitrage extrait du relevé TRI.")
             if ops_meta.get("assumption_note"):
                 st.caption(ops_meta["assumption_note"])
-        with t8:
+        with t9:
             if ctx["fig_waterfall_contract"] is not None:
                 st.subheader("Annexe : Waterfall de performance globale du contrat")
                 st.plotly_chart(ctx["fig_waterfall_contract"], use_container_width=True)
             if ctx["fig_waterfall_allocation"] is not None:
                 st.subheader("Annexe : Waterfall de l'allocation par support")
                 st.plotly_chart(ctx["fig_waterfall_allocation"], use_container_width=True)
-        with t9:
+        with t10:
             st.markdown("### 4ème de couverture — Clôture du bilan")
             c_card1, c_card2 = st.columns(2)
             with c_card1:
@@ -540,7 +578,7 @@ else:
         key="pptx_batch_group_folders",
     )
 
-    PPTX_LAYOUT_VERSION = "2026-11-14_v4_standard_15slides"
+    PPTX_LAYOUT_VERSION = "2026-12-07_v7_pdf_parser_fix"
     batch_signature = (
         PPTX_LAYOUT_VERSION,
         tuple(selected_clients),
@@ -550,6 +588,8 @@ else:
         show_versements_batch,
         show_arbitrages_batch,
         group_by_client_folder,
+        suravenir_details_signature(),
+        pdf_dir_signature(),
     )
 
     if st.button(

@@ -16,6 +16,9 @@ from reporting_helpers import (
     build_kpi_overrides,
     build_tri_figure,
     build_tri_history,
+    extract_suravenir_adjustments,
+    get_suravenir_details_for_contract,
+    is_euro_fund_row,
     load_latest_fund_perf_file,
     resolve_payment_source,
 )
@@ -74,6 +77,9 @@ tri_contracts_df, tri_contracts_map = match_tri_analyses_to_contracts(
 )
 tri_analysis = tri_contracts_map.get(str(contrat))
 
+suravenir_details = get_suravenir_details_for_contract(str(contrat))
+surav_adj = extract_suravenir_adjustments(suravenir_details)
+
 # --- START: KPI Calculations ---
 if not df_contrat_selected.empty:
     # Extract data
@@ -111,16 +117,36 @@ if not df_contrat_selected.empty:
             key=f"source_versements_{contrat}",
         )
 
-    source_context = resolve_payment_source(df_contrat_selected, tri_analysis, source_versements)
+    source_context = resolve_payment_source(
+        df_contrat_selected,
+        tri_analysis,
+        source_versements,
+        suravenir_details=suravenir_details,
+    )
     montant_versements_bruts = source_context.get("gross_used")
     montant_versements_nets = source_context.get("net_used")
-    kpi_data = build_kpi_overrides(df_contrat_selected, source_context)
+    kpi_data = build_kpi_overrides(
+        df_contrat_selected,
+        source_context,
+        suravenir_details=suravenir_details,
+    )
 
     # Display KPIs
     st.subheader("Indicateurs Clés de Performance")
     
     col1, col2 = st.columns(2)
-    col1.metric("Valorisation", f"{valorisation:,.0f} €".replace(",", " "))
+    val_delta = (
+        f"{surav_adj['net_adjustment']:+.2f} € courus".replace(".", ",")
+        if surav_adj["has_suravenir_details"] and abs(surav_adj["net_adjustment"]) >= 0.005
+        else None
+    )
+    val_help = (
+        f"Solde brut CSV : {kpi_data['valorisation_brute_str']} + Intérêts fonds € ({kpi_data['interets_fonds_euros_str']}) "
+        f"/ Frais UC ({kpi_data['frais_gestion_uc_str']})"
+        if surav_adj["has_suravenir_details"]
+        else None
+    )
+    col1.metric("Valorisation", kpi_data["valorisation_str"], delta=val_delta, help=val_help)
     col2.metric("TRA (estimé)", kpi_data["tra_str"].replace(",", "."))
 
     col3, col4 = st.columns(2)
@@ -140,6 +166,14 @@ if not df_contrat_selected.empty:
     col9, col10 = st.columns(2)
     col9.metric("TRI net", kpi_data["tri_net_str"].replace(",", "."))
     col10.metric("TRI brut", kpi_data["tri_brut_str"].replace(",", "."))
+
+    if surav_adj["has_suravenir_details"]:
+        col_fe1, col_fe2 = st.columns(2)
+        col_fe1.metric("Intérêts nets fonds € (courus)", kpi_data["interets_fonds_euros_str"])
+        col_fe2.metric("Frais de gestion UC (courus)", kpi_data["frais_gestion_uc_str"])
+        fetched_at = surav_adj.get("fetched_at") or ""
+        if fetched_at:
+            st.caption(f"Données Suravenir Oriadys (onglet Caractéristiques) synchronisées le {fetched_at[:16].replace('T', ' ')}.")
     
     st.divider()
 # --- END: KPI Calculations ---
@@ -162,13 +196,20 @@ else:
 
 
 # Updating contracts with allocation performance
-df_summary_allocations = df_allocations[~df_allocations['Type'].isin(
-    ["Fonds en Euros"])]
+is_euro_all = df_allocations.apply(
+    lambda r: is_euro_fund_row(r.get('Type'), r.get('Support'), r.get('Code ISIN')),
+    axis=1,
+)
+df_summary_allocations = df_allocations[~is_euro_all].copy()
+df_summary_allocations['+/- value (en €)'] = pd.to_numeric(
+    df_summary_allocations['+/- value (en €)'], errors='coerce'
+).fillna(0.0)
 df_summary_allocations = df_summary_allocations.groupby(
     'Numéro contrat')['+/- value (en €)'].sum().reset_index('Numéro contrat')
 
 df_contrats_upd = pd.merge(df_contrats, df_summary_allocations,
                            how='left', left_on='N° de contrat', right_on='Numéro contrat')
+df_contrats_upd['+/- value (en €)'] = pd.to_numeric(df_contrats_upd['+/- value (en €)'], errors='coerce').fillna(0.0)
 df_contrats_upd['Performance embarquée'] = df_contrats_upd[
     'Performance financière en euros (perf du contrat)'] - df_contrats_upd['+/- value (en €)']
 df_contrats_upd.rename(
@@ -199,7 +240,13 @@ if (
 
 # Waterfalls graphics for contracts & Allocation
 df_client_waterfall, measure = generate_contrats_waterfall(
-    df_contrats_upd, contrat, add_reduction_IR, IR_num)
+    df_contrats_upd,
+    contrat,
+    add_reduction_IR,
+    IR_num,
+    interets_fonds_euros=surav_adj["interets_fonds_euros"],
+    frais_gestion_uc=surav_adj["frais_gestion_uc"],
+)
 
 fig_waterfall_contract = go.Figure(go.Waterfall(
     name="20", orientation="v",
@@ -219,22 +266,38 @@ st.plotly_chart(fig_waterfall_contract, use_container_width=True)
 
 # Waterfall par typologie simplifiée (entre Situation contrat et Performance allocation)
 df_alloc_contrat_all = df_allocations[df_allocations['Numéro contrat'] == contrat].copy()
-df_alloc_uc = df_alloc_contrat_all[~df_alloc_contrat_all['Type'].isin(["Fonds en Euros"])].copy()
+is_euro_ctr = df_alloc_contrat_all.apply(
+    lambda r: is_euro_fund_row(r.get('Type'), r.get('Support'), r.get('Code ISIN')),
+    axis=1,
+)
+df_alloc_uc = df_alloc_contrat_all[~is_euro_ctr].copy()
 
-if not df_alloc_uc.empty and 'Encours en €' in df_alloc_uc.columns and '+/- value (en €)' in df_alloc_uc.columns:
-    df_alloc_uc['Encours en €'] = pd.to_numeric(df_alloc_uc['Encours en €'], errors='coerce').fillna(0.0)
-    df_alloc_uc['+/- value (en €)'] = pd.to_numeric(df_alloc_uc['+/- value (en €)'], errors='coerce').fillna(0.0)
-    if 'Type' not in df_alloc_uc.columns:
-        df_alloc_uc['Type'] = 'Support UC'
+df_alloc_wf_alloc = generate_allocations_waterfall(df_allocations, contrat, suravenir_details=suravenir_details)
+df_alloc_typo_src = df_alloc_wf_alloc[df_alloc_wf_alloc['measure'] != 'total'].copy() if not df_alloc_wf_alloc.empty else pd.DataFrame()
+
+if not df_alloc_typo_src.empty and '+/- value (en €)' in df_alloc_typo_src.columns:
+    if 'Encours en €' not in df_alloc_typo_src.columns:
+        df_alloc_typo_src['Encours en €'] = 0.0
+    df_alloc_typo_src['Encours en €'] = pd.to_numeric(df_alloc_typo_src['Encours en €'], errors='coerce').fillna(0.0)
+    df_alloc_typo_src['+/- value (en €)'] = pd.to_numeric(df_alloc_typo_src['+/- value (en €)'], errors='coerce').fillna(0.0)
+    if 'Type' not in df_alloc_typo_src.columns:
+        df_alloc_typo_src['Type'] = 'Support UC'
 
     mapping_simplifie, support_rules = load_typage_config(MAPPING_PATH)
-    df_alloc_uc['Type simplifié'] = df_alloc_uc.apply(
+    df_alloc_typo_src['Type simplifié'] = df_alloc_typo_src.apply(
         lambda row: map_simplified_type(row.get('Type'), row.get('Support'), mapping_simplifie, support_rules),
         axis=1,
     )
+    if not df_alloc_uc.empty:
+        df_alloc_uc['Encours en €'] = pd.to_numeric(df_alloc_uc['Encours en €'], errors='coerce').fillna(0.0)
+        df_alloc_uc['+/- value (en €)'] = pd.to_numeric(df_alloc_uc['+/- value (en €)'], errors='coerce').fillna(0.0)
+        df_alloc_uc['Type simplifié'] = df_alloc_uc.apply(
+            lambda row: map_simplified_type(row.get('Type'), row.get('Support'), mapping_simplifie, support_rules),
+            axis=1,
+        )
 
     df_typo_wf = (
-        df_alloc_uc.groupby('Type simplifié', as_index=False)
+        df_alloc_typo_src.groupby('Type simplifié', as_index=False)
         .agg({'Encours en €': 'sum', '+/- value (en €)': 'sum'})
         .sort_values('Encours en €', ascending=False)
     )
@@ -271,8 +334,7 @@ if not df_alloc_uc.empty and 'Encours en €' in df_alloc_uc.columns and '+/- va
     st.plotly_chart(fig_waterfall_typologie, use_container_width=True)
     ss['fig_waterfall_typologie'] = fig_waterfall_typologie
 
-df_allocations_waterfall = generate_allocations_waterfall(
-    df_allocations, contrat)
+df_allocations_waterfall = df_alloc_wf_alloc
 fig_waterfall_allocation = go.Figure(go.Waterfall(
     name="20", orientation="v",
     measure=df_allocations_waterfall['measure'],

@@ -32,7 +32,10 @@ from reporting_helpers import (
     build_contract_waterfall_figure,
     build_evolution_figure,
     build_kpi_overrides,
+    extract_suravenir_adjustments,
+    get_suravenir_details_for_contract,
     load_latest_fund_perf_file,
+    load_suravenir_contract_details,
     prepare_portfolio_lines_table,
     resolve_payment_source,
 )
@@ -1282,9 +1285,13 @@ def _add_styled_table(
 def _add_portfolio_lines_slide(
     slide,
     df_allocations_client: pd.DataFrame | None,
+    suravenir_details: dict[str, Any] | None = None,
 ) -> None:
     """Remplit la première slide de contenu avec le tableau détaillé des lignes du portefeuille groupé par type."""
-    df_display, rows, total_row, meta = prepare_portfolio_lines_table(df_allocations_client)
+    df_display, rows, total_row, meta = prepare_portfolio_lines_table(
+        df_allocations_client,
+        suravenir_details=suravenir_details,
+    )
     if df_display.empty or not rows:
         _add_picture_fit(
             slide,
@@ -1307,7 +1314,8 @@ def _add_portfolio_lines_slide(
     ]
     _add_kpi_strip(slide, kpis, top_in=1.28)
     tbl_top = 2.04
-    tbl_max_h = 4.88
+    has_euro_note = abs(float(meta.get("interets_fonds_euros", 0.0) or 0.0)) >= 0.005
+    tbl_max_h = 4.58 if has_euro_note else 4.88
 
     headers = ["Type (simplifié)", "Nom du support", "Code ISIN", "Encours", "Évolution"]
     col_widths = [2.4, 4.4, 1.8, 1.8, 1.7]
@@ -1327,6 +1335,18 @@ def _add_portfolio_lines_slide(
         empty_message="Aucune ligne de portefeuille disponible.",
         color_evolution=True,
     )
+    if has_euro_note:
+        int_val = float(meta["interets_fonds_euros"])
+        int_str = f"{int_val:+,.2f} €".replace(",", " ").replace(".", ",")
+        note_box = slide.shapes.add_textbox(Inches(0.61), Inches(6.65), Inches(12.1), Inches(0.28))
+        tf_n = note_box.text_frame
+        tf_n.word_wrap = True
+        p_n = tf_n.paragraphs[0]
+        p_n.text = f"* La ligne Fonds euros intègre {int_str} d'intérêts nets courus Suravenir."
+        p_n.font.name = "Calibri"
+        p_n.font.size = Pt(8.5)
+        p_n.font.italic = True
+        p_n.font.color.rgb = MUTED_TEXT
 
 
 def _add_operations_slide(
@@ -1498,6 +1518,7 @@ def build_contract_pptx_context(
     df_perfs: pd.DataFrame | None = None,
     latest_funds_file: str | None = None,
     monthly_contribution: float | None = None,
+    suravenir_details: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Prépare toutes les figures nécessaires au bilan PowerPoint à partir des helpers du GUI."""
     if auto_extract_tri:
@@ -1508,8 +1529,20 @@ def build_contract_pptx_context(
             tri_analysis=tri_analysis,
         )
 
-    source_context = resolve_payment_source(df_contrat_selected, tri_analysis, preferred_source)
-    kpis = build_kpi_overrides(df_contrat_selected, source_context)
+    if suravenir_details is None:
+        suravenir_details = get_suravenir_details_for_contract(contrat_num)
+
+    source_context = resolve_payment_source(
+        df_contrat_selected,
+        tri_analysis,
+        preferred_source,
+        suravenir_details=suravenir_details,
+    )
+    kpis = build_kpi_overrides(
+        df_contrat_selected,
+        source_context,
+        suravenir_details=suravenir_details,
+    )
     df_versements, df_arbitrages, ops_meta = prepare_operations_tables(tri_analysis)
 
     enveloppe = (
@@ -1531,12 +1564,14 @@ def build_contract_pptx_context(
         source_context=source_context,
         add_reduction_ir=is_per,
         ir_num=0.30 if is_per else 0.0,
+        suravenir_details=suravenir_details,
     )
 
     # 3. Waterfall allocation
     fig_waterfall_allocation = build_allocation_waterfall_figure(
         df_allocations_all=df_allocations_all,
         contrat_num=contrat_num,
+        suravenir_details=suravenir_details,
     )
 
     # 4 & 5. Évolution des fonds (tous les fonds + par classe d'actifs simplifiée)
@@ -1544,6 +1579,7 @@ def build_contract_pptx_context(
         df_perfs, latest_funds_file = load_latest_fund_perf_file(fonds_dir)
     fig_all_funds = None
     figures_by_class: list[tuple[str, go.Figure]] = []
+    figures_by_class_2ans: list[tuple[str, go.Figure]] = []
     missing_funds_labels: list[str] = []
 
     if not df_perfs.empty and not df_allocations_client.empty:
@@ -1570,6 +1606,22 @@ def build_contract_pptx_context(
             fig_all_funds = bundle.get("fig_all_funds")
             figures_by_class = bundle.get("figures_by_class", [])
             missing_funds_labels = bundle.get("missing_labels", [])
+
+        # Planche : Évolution des fonds par classe d'actifs sur 2 ans (en remontant 2 ans avant la date d'édition)
+        start_2ans = (pd.to_datetime(eff_end) - pd.DateOffset(years=2)).date()
+        eff_start_2ans = max(start_2ans, min_d)
+        if eff_start_2ans < eff_end:
+            bundle_2ans = build_contract_and_class_fund_figures(
+                df_perfs=df_perfs,
+                df_alloc_ctr=df_allocations_client,
+                contrat_num=contrat_num,
+                date_debut=eff_start_2ans,
+                date_fin=eff_end,
+                tri_analysis=tri_analysis,
+                show_versements=show_versements,
+                show_arbitrages=show_arbitrages,
+            )
+            figures_by_class_2ans = bundle_2ans.get("figures_by_class", [])
 
     # 6. Évolution temporelle de la VL du contrat avec versements et arbitrages
     df_hist_ctr = (
@@ -1609,7 +1661,7 @@ def build_contract_pptx_context(
             float(df_contrat_selected["Valorisation"].iloc[0])
             if not df_contrat_selected.empty and "Valorisation" in df_contrat_selected.columns
             else 0.0
-        )
+        ) + float(extract_suravenir_adjustments(suravenir_details)["net_adjustment"])
         date_val_raw = (
             df_contrat_selected["Date de valorisation"].iloc[0]
             if not df_contrat_selected.empty and "Date de valorisation" in df_contrat_selected.columns
@@ -1705,11 +1757,13 @@ def build_contract_pptx_context(
         "fig_waterfall_allocation": fig_waterfall_allocation,
         "fig_all_funds": fig_all_funds,
         "figures_by_class": figures_by_class,
+        "figures_by_class_2ans": figures_by_class_2ans,
         "fig_evol": fig_evol,
         "fig_projection_8ans": fig_projection_8ans,
         "fig_projection_2ans": fig_projection_2ans,
         "latest_funds_file": latest_funds_file,
         "missing_funds_labels": missing_funds_labels,
+        "suravenir_details": suravenir_details,
     }
 
 
@@ -1726,11 +1780,13 @@ def generate_contract_pptx(
     fig_evol: go.Figure | None,
     fig_projection_8ans: go.Figure | None = None,
     fig_projection_2ans: go.Figure | None = None,
+    figures_by_class_2ans: list[tuple[str, go.Figure]] | None = None,
     df_allocations_client: pd.DataFrame | None = None,
     kpis: dict[str, Any] | None = None,
     is_per: bool = False,
     tri_analysis: dict | None = None,
     auto_extract_tri: bool = True,
+    suravenir_details: dict[str, Any] | None = None,
 ) -> bytes:
     """Génère le document PowerPoint (.pptx) complet en mémoire et renvoie ses bytes."""
     if tri_analysis is None and auto_extract_tri:
@@ -1740,6 +1796,10 @@ def generate_contract_pptx(
             df_contrat_selected=df_contrat_sel,
             tri_analysis=None,
         )
+
+    if suravenir_details is None:
+        suravenir_details = get_suravenir_details_for_contract(contrat_num)
+    surav_adj = extract_suravenir_adjustments(suravenir_details)
 
     prs = Presentation()
     prs.slide_width = SLIDE_WIDTH
@@ -1761,6 +1821,7 @@ def generate_contract_pptx(
         if not df_contrat_sel.empty and "Valorisation" in df_contrat_sel.columns
         else 0.0
     )
+    valorisation_eff = valorisation + float(surav_adj["net_adjustment"])
     date_val_raw = (
         df_contrat_sel["Date de valorisation"].iloc[0]
         if not df_contrat_sel.empty and "Date de valorisation" in df_contrat_sel.columns
@@ -1773,7 +1834,7 @@ def generate_contract_pptx(
     )
     date_val_str = safe_date_format(date_val_raw, "%d/%m/%Y", "N/A")
     date_ouv_str = safe_date_format(date_ouv_raw, "%d/%m/%Y", "N/A")
-    valorisation_str = f"{valorisation:,.0f} €".replace(",", " ")
+    valorisation_str = f"{valorisation_eff:,.0f} €".replace(",", " ")
 
     contract_badge = f"{enveloppe}  •  {partenaire}  •  N° {contrat_num}"
     subtitle = (
@@ -1791,9 +1852,10 @@ def generate_contract_pptx(
     # + 1 (Fonds global) + N (Fonds par catégorie d'actifs) + [has_proj_8] + 1 (Détail flux & arbitrages)
     # + 1 (Waterfall contrat) + 1 (Waterfall allocation) + 1 (4ème de couverture)
     class_slides = figures_by_class or []
+    class_slides_2ans = figures_by_class_2ans or []
     has_proj_8 = 1 if fig_projection_8ans is not None else 0
     has_proj_2 = 1 if fig_projection_2ans is not None else 0
-    total_slides = 10 + len(class_slides) + has_proj_8 + has_proj_2
+    total_slides = 10 + len(class_slides) + len(class_slides_2ans) + has_proj_8 + has_proj_2
     slide_idx = 1
 
     # --- Slide 1 : Page de garde (informations clés du contrat) ---
@@ -1863,7 +1925,7 @@ def generate_contract_pptx(
 
     # --- Slide 3 : Détail des lignes du portefeuille groupé par type (simplifié) ---
     slide_lines = _new_slide("Détail des lignes du portefeuille")
-    _add_portfolio_lines_slide(slide_lines, df_allocations_client)
+    _add_portfolio_lines_slide(slide_lines, df_allocations_client, suravenir_details=suravenir_details)
 
     # --- Slide 4 : Évolution temporelle de la VL du contrat avec versements et arbitrages ---
     slide_vl = _new_slide("Évolution de la VL du contrat (versements et arbitrages)")
@@ -1934,7 +1996,7 @@ def generate_contract_pptx(
         empty_message="Aucun historique de performance disponible pour les fonds de ce contrat.",
     )
 
-    # --- Annexes : Un slide par catégorie d'actifs simplifiée ---
+    # --- Annexes : Un slide par catégorie d'actifs simplifiée (horizon 1 an / sélectionné) ---
     for asset_class, fig_cls in class_slides:
         slide_cls = _new_slide(f"Annexe — Évolution des fonds — {asset_class} (base 100)", is_annex=True)
         img_cls = convert_figure_to_png_bytes(
@@ -1949,6 +2011,26 @@ def generate_contract_pptx(
             max_height_in=5.65,
             aspect_ratio=1320 / 620,
             empty_message=f"Aucun historique disponible pour la classe {asset_class}.",
+        )
+
+    # --- Annexes : Un slide par catégorie d'actifs simplifiée (horizon 2 ans avant l'édition) ---
+    for asset_class, fig_cls_2a in class_slides_2ans:
+        slide_cls_2a = _new_slide(
+            f"Annexe — Évolution des fonds sur 2 ans — {asset_class} (base 100)",
+            is_annex=True,
+        )
+        img_cls_2a = convert_figure_to_png_bytes(
+            fig_cls_2a, width_px=1320, height_px=620, scale=2, legend_bottom=True
+        )
+        _add_picture_fit(
+            slide_cls_2a,
+            img_cls_2a,
+            left_in=0.45,
+            top_in=1.32,
+            max_width_in=12.43,
+            max_height_in=5.65,
+            aspect_ratio=1320 / 620,
+            empty_message=f"Aucun historique sur 2 ans disponible pour la classe {asset_class}.",
         )
 
     # --- Annexe : Plan de projection de la valorisation (Horizon 8 ans) ---
@@ -1987,6 +2069,8 @@ def generate_contract_pptx(
             ("Perf. / Versements bruts", str(kpis.get("var_vs_brut_pct_str", "N/A"))),
             ("TRI net / TRA", str(kpis.get("tri_net_str") if kpis.get("tri_net_str") not in (None, "N/A") else kpis.get("tra_str", "N/A"))),
         ]
+        if surav_adj["has_suravenir_details"] and abs(float(surav_adj["interets_fonds_euros"])) >= 0.005:
+            kpi_cards.append(("Intérêts fonds €", str(kpis.get("interets_fonds_euros_str", "N/A"))))
         _add_kpi_strip(slide_wf_c, kpi_cards, top_in=1.28)
         wf_top = 2.06
         wf_max_h = 4.92
@@ -2148,6 +2232,7 @@ def generate_batch_contract_pptx(
         resolved_tri_map = {}
 
     df_perfs, latest_funds_file = load_latest_fund_perf_file(fonds_dir)
+    suravenir_details_map = load_suravenir_contract_details()
 
     alloc_col = None
     if df_allocations_all is not None and not df_allocations_all.empty:
@@ -2192,6 +2277,7 @@ def generate_batch_contract_pptx(
                 continue
 
             tri_analysis = resolved_tri_map.get(contrat_num)
+            surav_det = get_suravenir_details_for_contract(contrat_num, suravenir_details_map)
             ctx = build_contract_pptx_context(
                 client_name=client_name,
                 contrat_num=contrat_num,
@@ -2210,6 +2296,7 @@ def generate_batch_contract_pptx(
                 auto_extract_tri=False,
                 df_perfs=df_perfs,
                 latest_funds_file=latest_funds_file,
+                suravenir_details=surav_det,
             )
 
             pptx_bytes = generate_contract_pptx(
@@ -2225,11 +2312,13 @@ def generate_batch_contract_pptx(
                 fig_evol=ctx["fig_evol"],
                 fig_projection_8ans=ctx.get("fig_projection_8ans"),
                 fig_projection_2ans=ctx.get("fig_projection_2ans"),
+                figures_by_class_2ans=ctx.get("figures_by_class_2ans"),
                 df_allocations_client=ctx.get("df_allocations_client"),
                 kpis=ctx["kpis"],
                 is_per=ctx["is_per"],
                 tri_analysis=ctx["tri_analysis"],
                 auto_extract_tri=False,
+                suravenir_details=ctx.get("suravenir_details"),
             )
 
             safe_client = sanitize_pptx_filename(client_name, "client")
@@ -2240,13 +2329,14 @@ def generate_batch_contract_pptx(
             archive_path = _deduplicate_archive_path(raw_archive_path, used_zip_paths)
 
             has_proj = (1 if ctx.get("fig_projection_8ans") else 0) + (1 if ctx.get("fig_projection_2ans") else 0)
+            cls_len = len(ctx["figures_by_class"]) + len(ctx.get("figures_by_class_2ans") or [])
             items.append(
                 {
                     "client_name": client_name,
                     "contrat_num": contrat_num,
                     "enveloppe": target["enveloppe"],
                     "is_per": ctx["is_per"],
-                    "slides_count": 10 + len(ctx["figures_by_class"]) + has_proj,
+                    "slides_count": 10 + cls_len + has_proj,
                     "file_name": unique_file_name,
                     "archive_path": archive_path,
                     "data": pptx_bytes,
