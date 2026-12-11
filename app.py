@@ -93,11 +93,11 @@ projection_page = st.Page(
 #    title = "Arbitrage",
 #    icon = '✍🏼'
 #)
-#VC_page = st.Page(
-#    page = 'views/versement_complementaire.py',
-#    title = "Versement complémentaire",
-#    icon = '💶'
-#)
+vc_page = st.Page(
+    page='views/versement_complementaire.py',
+    title="Versement complémentaire",
+    icon='💶',
+)
 sous_gestion_page = st.Page(
     page = 'views/sous_gestion.py',
     title = "Analyse portefeuille",
@@ -169,9 +169,17 @@ if df_contrat_selected is not None and hasattr(df_contrat_selected, "empty") and
 nav_items = {
     "DONNEES": [data_ingestion_page, extranet_proxeema_page],
     "CLIENT": [client_page, composition_page, perfo_page, projection_page],
-    "OPERATIONS": [page for page in [fiche_per_page if show_arbitrage_per else None,
-                                      fiche_av_page if show_arbitrage_av else None]
-                    if page is not None],
+    "OPERATIONS": [
+        vc_page,
+        *[
+            page
+            for page in [
+                fiche_per_page if show_arbitrage_per else None,
+                fiche_av_page if show_arbitrage_av else None,
+            ]
+            if page is not None
+        ],
+    ],
     "PORTEFEUILLE SOUS GESTION": [
         sous_gestion_page,
         exposition_page,
