@@ -1,4 +1,5 @@
 from datetime import datetime
+import json
 from pathlib import Path
 
 import pandas as pd
@@ -10,19 +11,29 @@ from config import (
     REAL_DATA_CONTRATS_PATH,
     REAL_DATA_FONDS_PATH,
 )
-from pdf_tri_analysis import DEFAULT_PDF_DIR
+from pdf_tri_analysis import APICIL_OPERATIONS_FILENAME, DEFAULT_PDF_DIR
 from proxeema_client import (
+    ApicilOtpRequiredError,
+    apicil_credentials_exist,
+    apicil_device_cookies_exist,
     authenticate_proxeema,
+    delete_apicil_credentials,
+    delete_apicil_device_cookies,
     delete_proxeema_credentials,
     delete_suravenir_credentials,
     extract_portfolio_funds_from_exports,
+    fetch_and_save_apicil_operations,
     fetch_and_save_proxeema_exports,
     fetch_and_save_quantalys_top10_csv,
     fetch_and_save_suravenir_details,
     fetch_and_save_suravenir_pdfs,
+    load_apicil_credentials,
+    load_apicil_device_cookies,
     load_proxeema_credentials,
     load_suravenir_credentials,
     proxeema_credentials_exist,
+    resend_apicil_otp,
+    save_apicil_credentials,
     save_proxeema_credentials,
     save_suravenir_credentials,
     suravenir_credentials_exist,
@@ -337,6 +348,222 @@ if fetch_surav_details_clicked:
             st.dataframe(pd.DataFrame(det_result["errors"]), use_container_width=True, hide_index=True)
     except Exception as exc:
         st.error(f"Échec de la récupération des caractéristiques Suravenir : {exc}")
+
+st.divider()
+st.subheader("Extranet APICIL (Historique des versements et frais)")
+
+saved_apicil = load_apicil_credentials()
+with st.container(border=True):
+    st.markdown("**Identifiants Extranet APICIL / Intencial**")
+    if apicil_credentials_exist() and saved_apicil["username"]:
+        st.success(f"Identifiants APICIL mémorisés dans le coffre local chiffré ({saved_apicil['username']}).")
+    else:
+        st.info("Saisissez vos identifiants APICIL ci-dessous puis cliquez sur Mémoriser.")
+
+    col_au, col_ap = st.columns(2)
+    with col_au:
+        apicil_username = st.text_input(
+            "Identifiant APICIL",
+            value=saved_apicil["username"],
+            key="apicil_user_input",
+        )
+    with col_ap:
+        apicil_password = st.text_input(
+            "Mot de passe APICIL",
+            value=saved_apicil["password"],
+            type="password",
+            key="apicil_pass_input",
+        )
+
+    col_asave, col_adel, col_adev, _ = st.columns([1, 1, 1, 1])
+    with col_asave:
+        if st.button("💾 Mémoriser les identifiants APICIL"):
+            try:
+                save_apicil_credentials(apicil_username, apicil_password)
+                st.success("Identifiants APICIL enregistrés dans le coffre local chiffré.")
+                st.rerun()
+            except Exception as exc:
+                st.error(str(exc))
+    with col_adel:
+        if st.button("🗑️ Supprimer APICIL du coffre", disabled=not apicil_credentials_exist()):
+            try:
+                delete_apicil_credentials()
+                st.success("Identifiants APICIL supprimés du coffre local.")
+                st.rerun()
+            except Exception as exc:
+                st.error(str(exc))
+    with col_adev:
+        if st.button("🔓 Réinitialiser appareil de confiance", disabled=not apicil_device_cookies_exist()):
+            try:
+                delete_apicil_device_cookies()
+                st.session_state.pop("apicil_otp_pending", None)
+                st.success("Cookie d'appareil de confiance APICIL supprimé.")
+                st.rerun()
+            except Exception as exc:
+                st.error(str(exc))
+
+apicil_ops_path = Path(DEFAULT_PDF_DIR) / APICIL_OPERATIONS_FILENAME
+apicil_status_parts: list[str] = []
+if apicil_ops_path.exists():
+    try:
+        ap_meta = json.loads(apicil_ops_path.read_text(encoding="utf-8"))
+        fetched_str = str(ap_meta.get("fetched_at") or "")[:16].replace("T", " ")
+        cnt_str = ap_meta.get("contracts_count", len(ap_meta.get("contracts") or []))
+        apicil_status_parts.append(f"Dernière synchro APICIL : {cnt_str} contrat(s) ({fetched_str})")
+    except Exception:
+        apicil_status_parts.append(f"Fichier `{APICIL_OPERATIONS_FILENAME}` présent")
+else:
+    apicil_status_parts.append("Aucune synchronisation APICIL enregistrée pour le moment")
+
+if apicil_device_cookies_exist():
+    dev_meta = load_apicil_device_cookies()
+    dev_saved = str(dev_meta.get("saved_at") or "")[:10]
+    apicil_status_parts.append(
+        f"Appareil de confiance APICIL mémorisé (90 j{f' depuis le {dev_saved}' if dev_saved else ''})"
+    )
+else:
+    apicil_status_parts.append("Code 2FA email requis à la prochaine première connexion")
+st.caption(" • ".join(apicil_status_parts))
+
+fetch_apicil_clicked = st.button(
+    "📄 Synchroniser l'historique des versements et frais APICIL (tous les contrats)",
+    type="primary",
+    use_container_width=True,
+    key="btn_sync_apicil_ops",
+)
+
+
+def _run_apicil_sync(otp_code: str | None = None, remember_dev: bool = True):
+    try:
+        with st.status("Synchronisation APICIL Hub en cours...", expanded=True) as ap_status:
+            st.write("🔐 Authentification sur `hub-stellium.avepargne.fr`...")
+            progress_bar_ap = st.progress(0.0, text="Initialisation de la lecture APICIL...")
+            progress_label_ap = st.empty()
+
+            def _on_ap_progress(idx: int, total: int, cid: str, titulaire: str):
+                frac = idx / max(total, 1)
+                progress_bar_ap.progress(frac, text=f"{idx}/{total} — {cid}")
+                progress_label_ap.markdown(f"[{idx}/{total}] Lecture du contrat **{cid}** ({titulaire})...")
+
+            ap_res = fetch_and_save_apicil_operations(
+                apicil_username=apicil_username,
+                apicil_password=apicil_password,
+                otp=otp_code,
+                remember_device=remember_dev,
+                progress_callback=_on_ap_progress,
+            )
+            progress_bar_ap.progress(1.0, text="Synchronisation APICIL terminée !")
+            progress_label_ap.empty()
+
+            st.session_state.pop("apicil_otp_pending", None)
+            st.cache_resource.clear()
+            st.cache_data.clear()
+
+            nb_ok_ap = len(ap_res["synced"])
+            nb_err_ap = len(ap_res["errors"])
+            nb_tot_ap = ap_res["total"]
+            ap_status.update(
+                label=f"Historique APICIL synchronisé : {nb_ok_ap}/{nb_tot_ap} contrats",
+                state="complete" if nb_err_ap == 0 else "error",
+            )
+
+        if ap_res["synced"]:
+            trusted_msg = " (appareil mémorisé 90 jours)" if ap_res.get("trusted_device_saved") else ""
+            st.success(
+                f"✅ **{len(ap_res['synced'])} / {ap_res['total']}** contrats APICIL enregistrés "
+                f"dans `{ap_res['operations_path'].name}`{trusted_msg}."
+            )
+            with st.expander(f"Voir le détail des {len(ap_res['synced'])} contrats APICIL synchronisés"):
+                df_ap_sync = pd.DataFrame(
+                    [
+                        {
+                            "N° de contrat": d["contrat_id"],
+                            "Titulaire": d.get("titulaire", ""),
+                            "Produit": d.get("produit", ""),
+                            "Type": d.get("type_produit", ""),
+                            "Mouvements": d.get("nb_mouvements", 0),
+                            "Versements bruts (€)": d.get("versements_bruts", 0.0),
+                            "Versements nets (€)": d.get("versements_nets", 0.0),
+                            "Frais entrée (€)": d.get("frais_entree", 0.0),
+                            "Frais gestion UC (€)": d.get("frais_gestion_uc", 0.0),
+                            "Intérêts nets fonds € (€)": d.get("interets_fonds_euros_nets", 0.0),
+                        }
+                        for d in ap_res["synced"]
+                    ]
+                )
+                st.dataframe(df_ap_sync, use_container_width=True, hide_index=True)
+
+        if ap_res["errors"]:
+            st.warning(f"⚠️ {len(ap_res['errors'])} contrat(s) APICIL en erreur :")
+            st.dataframe(pd.DataFrame(ap_res["errors"]), use_container_width=True, hide_index=True)
+
+    except ApicilOtpRequiredError as otp_exc:
+        st.session_state["apicil_otp_pending"] = {
+            "contact": otp_exc.contact,
+            "type_contact": otp_exc.type_contact,
+            "period_days": otp_exc.period_days,
+            "message": otp_exc.message,
+        }
+        st.info(
+            f"🔐 Authentification forte APICIL requise : {otp_exc.message}"
+        )
+    except Exception as exc:
+        st.error(f"Échec de la synchronisation APICIL : {exc}")
+
+
+if fetch_apicil_clicked:
+    _run_apicil_sync(otp_code=None, remember_dev=True)
+
+otp_pending = st.session_state.get("apicil_otp_pending")
+if isinstance(otp_pending, dict):
+    with st.container(border=True):
+        st.markdown("**Validation 2FA APICIL requise**")
+        st.caption(
+            otp_pending.get("message")
+            or f"Saisissez le code de sécurité envoyé à {otp_pending.get('contact') or 'votre email'}."
+        )
+        col_otp1, col_otp2 = st.columns([2, 2])
+        with col_otp1:
+            apicil_otp_input = st.text_input(
+                "Code de sécurité APICIL",
+                max_chars=8,
+                key="apicil_otp_code_input",
+                placeholder="Ex: 123456",
+            )
+        with col_otp2:
+            period_d = otp_pending.get("period_days") or 90
+            apicil_remember_dev = st.checkbox(
+                f"Mémoriser cet appareil ({period_d} jours)",
+                value=True,
+                key="apicil_remember_device_cb",
+            )
+        col_ov1, col_ov2, _ = st.columns([1.4, 1.2, 1.4])
+        with col_ov1:
+            validate_otp_clicked = st.button(
+                "✅ Valider le code et synchroniser",
+                type="primary",
+                use_container_width=True,
+                key="btn_validate_apicil_otp",
+            )
+        with col_ov2:
+            resend_otp_clicked = st.button(
+                "📧 Renvoyer un code",
+                use_container_width=True,
+                key="btn_resend_apicil_otp",
+            )
+
+        if resend_otp_clicked:
+            try:
+                resend_apicil_otp(apicil_username, apicil_password)
+                st.success(f"Nouveau code de sécurité renvoyé vers {otp_pending.get('contact') or 'votre contact'}.")
+            except Exception as exc:
+                st.error(f"Impossible de renvoyer le code : {exc}")
+
+        if validate_otp_clicked:
+            if not (apicil_otp_input or "").strip():
+                st.warning("Veuillez saisir le code de sécurité reçu.")
+            else:
+                _run_apicil_sync(otp_code=apicil_otp_input.strip(), remember_dev=apicil_remember_dev)
 
 st.divider()
 st.subheader("Quantalys Optimiz-Portfolio (Historique de performance des fonds)")

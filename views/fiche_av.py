@@ -15,6 +15,7 @@ from pathlib import Path
 import PyPDF2
 from pdfrw import PdfDict, PdfName, PdfObject, PdfReader, PdfString, PdfWriter
 from gemini_secret import load_gemini_api_key
+from suravenir_arbitrage_ui import render_suravenir_arbitrage_section
 
 BASE_DIR = Path(__file__).resolve().parents[1]
 TEMPLATE_PATH = BASE_DIR / "pdf" / "AV" / "Fiche Conseil Assurance Vie Arbitrage 03-25.pdf"
@@ -904,122 +905,171 @@ def main():
 
     if not TEMPLATE_PATH.exists():
         st.error("Le fichier PDF modele est introuvable. Verifiez le chemin pdf/AV/Fiche Conseil Assurance Vie Arbitrage 03-25.pdf.")
-        return
+    else:
+        contract_value = ""
+        contract_index = None
+        for idx, (label, value) in enumerate(contract_options):
+            if label == contrat_select_label:
+                contract_value = value
+                contract_index = idx
+                break
 
-    contract_value = ""
-    contract_index = None
-    for idx, (label, value) in enumerate(contract_options):
-        if label == contrat_select_label:
-            contract_value = value
-            contract_index = idx
-            break
+        choice_indices = {}
+        if contract_index is not None:
+            choice_indices["choixcontrat"] = contract_index
 
-    choice_indices = {}
-    if contract_index is not None:
-        choice_indices["choixcontrat"] = contract_index
+        if objectif_label in objectif_labels:
+            choice_indices["objectifarbitrage"] = objectif_labels.index(objectif_label)
+        if option_label in option_labels:
+            choice_indices["options"] = option_labels.index(option_label)
 
-    if objectif_label in objectif_labels:
-        choice_indices["objectifarbitrage"] = objectif_labels.index(objectif_label)
-    if option_label in option_labels:
-        choice_indices["options"] = option_labels.index(option_label)
-
-    profil_map = {
-        "Securise": "/Choix1",
-        "Prudent": "/Choix2",
-        "Equilibre": "/Choix3",
-        "Dynamique": "/Choix4",
-    }
-    profilcible_map = {
-        "Securise": "/1",
-        "Prudent": "/2",
-        "Equilibre": PROFILE_BALANCED_VALUE,
-        "Dynamique": "/4",
-    }
-    profil_code_map = {
-        "Securise": "1",
-        "Prudent": "2",
-        "Equilibre": "3",
-        "Dynamique": "4",
-    }
-
-    objectif_value = dict(objectif_options).get(objectif_label, objectif_label)
-
-    form_fields = {
-        "Nomclient": nom_client,
-        "Prenomclient": prenom_client,
-        "Nomclient2": nom_client,
-        "Prenomclient2": prenom_client,
-        "Nomconsultant": nomcslt,
-        "Prenomconsultant": prenomcslt,
-        "Raisonsociale": raisonsociale,
-        "compagnie": compagnie,
-        "enveloppe": numcontrat,
-        "Profilaccepte": profile_choice,
-        "Profilallocode": profil_code_map.get(profile_target, "3"),
-        "horizonretraite": horizon_choice,
-        "objectifarbitrage": objectif_value or "",
-        "justifmotifarbitrage": justif_arbitrage,
-        "justifautre": autres_nature,
-        "Justifoption": autres_nature,
-        "RemarqueGestionlibre": allocation_text,
-        "TexteGestionPilote": allocation_text,
-        "TexteGestionProfile": allocation_text,
-    }
-
-    if contract_value:
-        form_fields["choixcontrat"] = contract_value
-    if option_label:
-        option_value = dict(option_choices).get(option_label, option_label)
-        form_fields["options"] = option_value
-
-    desinvest_text = _format_support_lines(desinvest_rows, "Desinvest %")
-    invest_text = _format_support_lines(invest_rows, "Invest %")
-    form_fields["JustifVC"] = desinvest_text
-    form_fields["JustifVC2"] = invest_text
-    form_fields["Justifdyna"] = desinvest_text
-    form_fields["Justidyna2"] = invest_text
-
-    form_fields["Profilacceptecode"] = profil_code_map.get(profile_choice, "3")
-
-    for objective in objectives:
-        field_name = OBJECTIVE_FIELD_MAP.get(objective)
-        if field_name:
-            form_fields[field_name] = "/Oui"
-
-    if st.button("Generer la fiche Assurance-vie"):
-        horizon_map = {
-            "< 2 ans": "/1",
-            "entre 2 et 5 ans": "/2",
-            "entre 5 et 8 ans": "/3",
-            "> 8 ans": "/4",
-            "Retraite": "/5",
+        profil_map = {
+            "Securise": "/Choix1",
+            "Prudent": "/Choix2",
+            "Equilibre": "/Choix3",
+            "Dynamique": "/Choix4",
         }
-        button_values = {
-            "profil": profil_map.get(profile_choice, "/Choix3"),
-            "profilcible": profilcible_map.get(profile_target, PROFILE_BALANCED_VALUE),
-            "horizon": horizon_map.get(horizon_choice, "/3"),
-            "SelectionGestionlibre": "/1",
+        profilcible_map = {
+            "Securise": "/1",
+            "Prudent": "/2",
+            "Equilibre": PROFILE_BALANCED_VALUE,
+            "Dynamique": "/4",
         }
-        if "Modification de la selection des supports" in nature_choices:
-            button_values["Selectop"] = "/2"
-        if "Reequilibrage du portefeuille" in nature_choices:
-            button_values["Selectop2"] = "/5"
-        if "Autres" in nature_choices:
-            button_values["Selectop3"] = "/6"
-        pdf_bytes = _fill_pdf(
-            form_fields,
-            button_values=button_values,
-            choice_indices=choice_indices,
-        )
-        investor_file_label = "_".join(
-            part for part in [_file_safe_name(prenom_client), _file_safe_name(nom_client)] if part
-        )
-        st.download_button(
-            label="Telecharger la fiche Assurance-vie remplie",
-            data=pdf_bytes,
-            file_name=f"Fiche_AV_{investor_file_label}.pdf",
-            mime="application/pdf"
-        )
+        profil_code_map = {
+            "Securise": "1",
+            "Prudent": "2",
+            "Equilibre": "3",
+            "Dynamique": "4",
+        }
+
+        objectif_value = dict(objectif_options).get(objectif_label, objectif_label)
+
+        form_fields = {
+            "Nomclient": nom_client,
+            "Prenomclient": prenom_client,
+            "Nomclient2": nom_client,
+            "Prenomclient2": prenom_client,
+            "Nomconsultant": nomcslt,
+            "Prenomconsultant": prenomcslt,
+            "Raisonsociale": raisonsociale,
+            "compagnie": compagnie,
+            "enveloppe": numcontrat,
+            "Profilaccepte": profile_choice,
+            "Profilallocode": profil_code_map.get(profile_target, "3"),
+            "horizonretraite": horizon_choice,
+            "objectifarbitrage": objectif_value or "",
+            "justifmotifarbitrage": justif_arbitrage,
+            "justifautre": autres_nature,
+            "Justifoption": autres_nature,
+            "RemarqueGestionlibre": allocation_text,
+            "TexteGestionPilote": allocation_text,
+            "TexteGestionProfile": allocation_text,
+        }
+
+        if contract_value:
+            form_fields["choixcontrat"] = contract_value
+        if option_label:
+            option_value = dict(option_choices).get(option_label, option_label)
+            form_fields["options"] = option_value
+
+        desinvest_text = _format_support_lines(desinvest_rows, "Desinvest %")
+        invest_text = _format_support_lines(invest_rows, "Invest %")
+        form_fields["JustifVC"] = desinvest_text
+        form_fields["JustifVC2"] = invest_text
+        form_fields["Justifdyna"] = desinvest_text
+        form_fields["Justidyna2"] = invest_text
+
+        form_fields["Profilacceptecode"] = profil_code_map.get(profile_choice, "3")
+
+        for objective in objectives:
+            field_name = OBJECTIVE_FIELD_MAP.get(objective)
+            if field_name:
+                form_fields[field_name] = "/Oui"
+
+        if st.button("Generer la fiche Assurance-vie"):
+            horizon_map = {
+                "< 2 ans": "/1",
+                "entre 2 et 5 ans": "/2",
+                "entre 5 et 8 ans": "/3",
+                "> 8 ans": "/4",
+                "Retraite": "/5",
+            }
+            button_values = {
+                "profil": profil_map.get(profile_choice, "/Choix3"),
+                "profilcible": profilcible_map.get(profile_target, PROFILE_BALANCED_VALUE),
+                "horizon": horizon_map.get(horizon_choice, "/3"),
+                "SelectionGestionlibre": "/1",
+            }
+            if "Modification de la selection des supports" in nature_choices:
+                button_values["Selectop"] = "/2"
+            if "Reequilibrage du portefeuille" in nature_choices:
+                button_values["Selectop2"] = "/5"
+            if "Autres" in nature_choices:
+                button_values["Selectop3"] = "/6"
+            pdf_bytes = _fill_pdf(
+                form_fields,
+                button_values=button_values,
+                choice_indices=choice_indices,
+            )
+            investor_file_label = "_".join(
+                part for part in [_file_safe_name(prenom_client), _file_safe_name(nom_client)] if part
+            )
+            st.download_button(
+                label="Telecharger la fiche Assurance-vie remplie",
+                data=pdf_bytes,
+                file_name=f"Fiche_AV_{investor_file_label}.pdf",
+                mime="application/pdf"
+            )
+
+    # Préparation et sauvegarde EN ATTENTE sur Oriadys Suravenir
+    type_by_isin: dict[str, str] = {}
+    df_alloc_src = ss.get("df_allocations_client", pd.DataFrame())
+    if isinstance(df_alloc_src, pd.DataFrame) and not df_alloc_src.empty and "Code ISIN" in df_alloc_src.columns:
+        for _, r_alloc in df_alloc_src.iterrows():
+            k_isin = str(r_alloc.get("Code ISIN") or "").strip().upper()
+            if k_isin and k_isin not in type_by_isin:
+                type_by_isin[k_isin] = str(r_alloc.get("Type") or "").strip()
+
+    sura_desinvest = [
+        {
+            "isin": str(r.get("Code ISIN") or "").strip().upper(),
+            "nom": str(r.get("Support") or "").strip(),
+            "type": type_by_isin.get(str(r.get("Code ISIN") or "").strip().upper(), ""),
+            "pourcentage": float(r.get("Desinvest %") or 0.0),
+        }
+        for r in desinvest_rows
+        if float(r.get("Desinvest %") or 0.0) > 0
+    ]
+    sura_reinvest = [
+        {
+            "isin": str(r.get("Code ISIN") or "").strip().upper(),
+            "nom": str(r.get("Support") or "").strip(),
+            "type": type_by_isin.get(str(r.get("Code ISIN") or "").strip().upper(), ""),
+            "pourcentage": float(r.get("Invest %") or 0.0),
+        }
+        for r in invest_rows
+        if float(r.get("Invest %") or 0.0) > 0
+    ]
+    numero_contrat_oriadys = str(
+        df_contrat_selected["Identifiant du contrat"].iloc[0]
+        if "Identifiant du contrat" in df_contrat_selected.columns
+        and str(df_contrat_selected["Identifiant du contrat"].iloc[0] or "").strip() not in ("", "nan", "None")
+        else numcontrat
+    ).strip()
+    can_submit_sura = (
+        bool(sura_desinvest)
+        and bool(sura_reinvest)
+        and abs(sum(r["pourcentage"] for r in sura_reinvest) - 100.0) <= 0.05
+    )
+    render_suravenir_arbitrage_section(
+        contract_key=f"fiche_av::{numero_contrat_oriadys}",
+        numero_contrat=numero_contrat_oriadys,
+        partenaire_nom=compagnie,
+        desinvest_payload=sura_desinvest,
+        reinvest_payload=sura_reinvest,
+        can_submit=can_submit_sura,
+        key_prefix="fiche_av",
+    )
 
 
 if __name__ == "__main__":

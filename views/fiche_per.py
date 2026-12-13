@@ -16,6 +16,7 @@ from pathlib import Path
 import PyPDF2
 from pdfrw import PdfDict, PdfName, PdfObject, PdfReader, PdfString, PdfWriter
 from gemini_secret import load_gemini_api_key
+from suravenir_arbitrage_ui import render_suravenir_arbitrage_section
 
 BASE_DIR = Path(__file__).resolve().parents[1]
 TEMPLATE_PATH = BASE_DIR / "pdf" / "PER" / "Fiche Conseil Vierge Courtage PPv3.pdf"
@@ -1039,57 +1040,107 @@ def main():
 
     if not TEMPLATE_PATH.exists():
         st.error("Le fichier PDF modele est introuvable. Verifiez le chemin pdf/PER/Fiche Conseil Vierge Courtage PPv3.pdf.")
-        return
+    else:
+        contract_value = ""
+        contract_index = None
+        for idx, (label, value) in enumerate(contract_options):
+            if label == contrat_select_label:
+                contract_value = value
+                contract_index = idx
+                break
 
-    contract_value = ""
-    contract_index = None
-    for idx, (label, value) in enumerate(contract_options):
-        if label == contrat_select_label:
-            contract_value = value
-            contract_index = idx
-            break
+        form_fields = {
+            "invest1": invest1,
+            "numcontrat": numcontrat,
+            "compagnie": compagnie,
+            "nomcslt": nomcslt,
+            "prenomcslt": prenomcslt,
+            "raisonsociale": raisonsociale,
+            "Text1": envelope_text,
+            "Text2": contract_text,
+            "Text3": allocation_text,
+            "Text4": "",
+        }
 
-    form_fields = {
-        "invest1": invest1,
-        "numcontrat": numcontrat,
-        "compagnie": compagnie,
-        "nomcslt": nomcslt,
-        "prenomcslt": prenomcslt,
-        "raisonsociale": raisonsociale,
-        "Text1": envelope_text,
-        "Text2": contract_text,
-        "Text3": allocation_text,
-        "Text4": "",
-    }
+        for objective in objectives:
+            field_name = OBJECTIVE_FIELD_MAP.get(objective)
+            if field_name:
+                form_fields[field_name] = "/1"
 
-    for objective in objectives:
-        field_name = OBJECTIVE_FIELD_MAP.get(objective)
-        if field_name:
-            form_fields[field_name] = "/1"
+        if contract_value:
+            form_fields["nomcontrat"] = contract_value
 
-    if contract_value:
-        form_fields["nomcontrat"] = contract_value
+        if st.button("Generer la fiche PER"):
+            profile_value = {
+                "Securise": "/1",
+                "Prudent": "/2",
+                "Equilibre": PROFILE_BALANCED_VALUE,
+                "Dynamique": "/4",
+            }.get(profile_choice, PROFILE_BALANCED_VALUE)
+            choice_indices = {"nomcontrat": contract_index} if contract_index is not None else None
+            pdf_bytes = _fill_pdf(
+                form_fields,
+                horizon_value=HORIZON_RETIREMENT_VALUE,
+                profile_value=profile_value,
+                choice_indices=choice_indices,
+            )
+            st.download_button(
+                label="Telecharger la fiche PER remplie",
+                data=pdf_bytes,
+                file_name=f"Fiche_PER_{investor_file_label}_{numcontrat or 'contrat'}.pdf",
+                mime="application/pdf"
+            )
 
-    if st.button("Generer la fiche PER"):
-        profile_value = {
-            "Securise": "/1",
-            "Prudent": "/2",
-            "Equilibre": PROFILE_BALANCED_VALUE,
-            "Dynamique": "/4",
-        }.get(profile_choice, PROFILE_BALANCED_VALUE)
-        choice_indices = {"nomcontrat": contract_index} if contract_index is not None else None
-        pdf_bytes = _fill_pdf(
-            form_fields,
-            horizon_value=HORIZON_RETIREMENT_VALUE,
-            profile_value=profile_value,
-            choice_indices=choice_indices,
-        )
-        st.download_button(
-            label="Telecharger la fiche PER remplie",
-            data=pdf_bytes,
-            file_name=f"Fiche_PER_{investor_file_label}_{numcontrat or 'contrat'}.pdf",
-            mime="application/pdf"
-        )
+    # Préparation et sauvegarde EN ATTENTE sur Oriadys Suravenir
+    type_by_isin: dict[str, str] = {}
+    df_alloc_src = ss.get("df_allocations_client", pd.DataFrame())
+    if isinstance(df_alloc_src, pd.DataFrame) and not df_alloc_src.empty and "Code ISIN" in df_alloc_src.columns:
+        for _, r_alloc in df_alloc_src.iterrows():
+            k_isin = str(r_alloc.get("Code ISIN") or "").strip().upper()
+            if k_isin and k_isin not in type_by_isin:
+                type_by_isin[k_isin] = str(r_alloc.get("Type") or "").strip()
+
+    sura_desinvest = [
+        {
+            "isin": str(r.get("Code ISIN") or "").strip().upper(),
+            "nom": str(r.get("Support") or "").strip(),
+            "type": type_by_isin.get(str(r.get("Code ISIN") or "").strip().upper(), ""),
+            "pourcentage": float(r.get("Desinvest %") or 0.0),
+        }
+        for r in desinvest_rows
+        if float(r.get("Desinvest %") or 0.0) > 0
+    ]
+    sura_reinvest = [
+        {
+            "isin": str(r.get("Code ISIN") or "").strip().upper(),
+            "nom": str(r.get("Support") or "").strip(),
+            "type": type_by_isin.get(str(r.get("Code ISIN") or "").strip().upper(), ""),
+            "pourcentage": float(r.get("Invest %") or 0.0),
+        }
+        for r in invest_rows
+        if float(r.get("Invest %") or 0.0) > 0
+    ]
+    numero_contrat_oriadys = str(
+        df_contrat_selected["Identifiant du contrat"].iloc[0]
+        if "Identifiant du contrat" in df_contrat_selected.columns
+        and str(df_contrat_selected["Identifiant du contrat"].iloc[0] or "").strip() not in ("", "nan", "None")
+        else numcontrat
+    ).strip()
+    can_submit_sura = (
+        operation_type == "Arbitrage"
+        and bool(sura_desinvest)
+        and bool(sura_reinvest)
+        and abs(sum(r["pourcentage"] for r in sura_reinvest) - 100.0) <= 0.05
+    )
+    render_suravenir_arbitrage_section(
+        contract_key=f"fiche_per::{numero_contrat_oriadys}",
+        numero_contrat=numero_contrat_oriadys,
+        partenaire_nom=compagnie,
+        desinvest_payload=sura_desinvest,
+        reinvest_payload=sura_reinvest,
+        can_submit=can_submit_sura,
+        key_prefix="fiche_per",
+    )
 
 
 if __name__ == "__main__":

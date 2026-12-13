@@ -99,8 +99,20 @@ if not df_contrat_selected.empty:
         ecart_brut = gross_total - float(montant_versements_bruts_csv)
         ecart_net = net_total - float(montant_versements_nets_csv)
         ecart_detecte = abs(ecart_brut) > tolerance_euro or abs(ecart_net) > tolerance_euro
+        csv_missing_entry_fees = (
+            abs(ecart_net) <= tolerance_euro
+            and abs(float(montant_versements_bruts_csv) - float(montant_versements_nets_csv)) <= tolerance_euro
+            and ecart_brut > tolerance_euro
+        )
 
-        if ecart_detecte:
+        if csv_missing_entry_fees:
+            st.info(
+                (
+                    "Versements nets cohérents (écart ≤ 1 €). Le CSV Proxeema ne remonte pas les frais d'entrée "
+                    f"({ecart_brut:,.0f} €) : la source « Releve d'operations TRI » restitue les versements bruts et frais réels."
+                ).replace(",", " ")
+            )
+        elif ecart_detecte:
             st.warning(
                 (
                     "Ecart detecte entre versements CSV et releves d'operations. "
@@ -113,6 +125,7 @@ if not df_contrat_selected.empty:
         source_versements = st.radio(
             "Source des versements a considerer pour la page",
             options=["CSV contrats", "Releve d'operations TRI"],
+            index=1 if csv_missing_entry_fees else 0,
             horizontal=True,
             key=f"source_versements_{contrat}",
         )
@@ -174,6 +187,31 @@ if not df_contrat_selected.empty:
         fetched_at = surav_adj.get("fetched_at") or ""
         if fetched_at:
             st.caption(f"Données Suravenir Oriadys (onglet Caractéristiques) synchronisées le {fetched_at[:16].replace('T', ' ')}.")
+
+    if tri_analysis and tri_analysis.get("source") == "apicil_api":
+        fg_uc = float(tri_analysis.get("frais_gestion_uc_total") or 0.0)
+        fg_eur = float(tri_analysis.get("frais_gestion_euro_total") or 0.0)
+        int_brut = float(tri_analysis.get("interets_fonds_euros_bruts") or 0.0)
+        ps_tot = float(tri_analysis.get("prelevements_sociaux_total") or 0.0)
+        int_net = float(tri_analysis.get("interets_fonds_euros_nets") or 0.0)
+        ap_cols = st.columns(3 if (fg_eur > 0 or abs(int_brut) > 0 or abs(int_net) > 0) else 1)
+        ap_cols[0].metric("Frais de gestion UC cumulés", f"{fg_uc:,.2f} €".replace(",", " "))
+        col_idx = 1
+        if fg_eur > 0 and col_idx < len(ap_cols):
+            ap_cols[col_idx].metric("Frais de gestion Fonds € cumulés", f"{fg_eur:,.2f} €".replace(",", " "))
+            col_idx += 1
+        if (abs(int_brut) >= 0.005 or abs(int_net) >= 0.005) and col_idx < len(ap_cols):
+            ap_cols[col_idx].metric("Intérêts nets Fonds € cumulés", f"{int_net:,.2f} €".replace(",", " "))
+        ap_fetched = str(tri_analysis.get("apicil_fetched_at") or "")
+        ap_caption = "Détail cumulé APICIL (déjà intégré dans la valorisation)"
+        if abs(int_brut) >= 0.005:
+            ap_caption += (
+                f" — Intérêts bruts : {int_brut:,.2f} € | Frais gestion Fonds € : -{fg_eur:,.2f} € "
+                f"| Prélèvements sociaux : -{ps_tot:,.2f} €"
+            ).replace(",", " ")
+        if ap_fetched:
+            ap_caption += f" • Synchronisé le {ap_fetched[:16].replace('T', ' ')}"
+        st.caption(ap_caption)
     
     st.divider()
 # --- END: KPI Calculations ---

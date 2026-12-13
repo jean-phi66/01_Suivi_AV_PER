@@ -26,10 +26,12 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from analyse_SRI import generate_fig_SRI
+from config import BASE_EXPORTS_PATH
 from data_loader import (
     ContractLookupError,
     load_suivi_dataset,
     resolve_contract_selection,
+    to_numeric_amount,
 )
 from pptx_report_generator import (
     build_batch_pptx_targets,
@@ -41,13 +43,29 @@ from pptx_report_generator import (
     sanitize_pptx_filename,
 )
 from proxeema_client import (
+    ApicilOtpRequiredError,
+    OriadysApiError,
     authenticate_proxeema,
+    create_suravenir_eform_envelope,
+    fetch_and_save_apicil_operations,
     fetch_and_save_proxeema_exports,
     fetch_and_save_quantalys_top10_csv,
     fetch_and_save_suravenir_details,
     fetch_and_save_suravenir_pdfs,
+    fetch_suravenir_arbitrage_context,
+    fetch_suravenir_eform_context,
+    fetch_suravenir_eform_followups,
+    fetch_suravenir_eform_motifs,
+    fetch_suravenir_ve_context,
+    import_quantalys_contract_allocation,
+    load_apicil_credentials,
     load_proxeema_credentials,
     load_suravenir_credentials,
+    prepare_and_save_suravenir_arbitrage_draft,
+    prepare_and_save_suravenir_versement_draft,
+    project_versement_complementaire_annexe,
+    resend_apicil_otp,
+    search_quantalys_funds,
 )
 from projection_helpers import (
     build_projection_breakdown_figure,
@@ -1229,6 +1247,955 @@ def _handle_sync(args: argparse.Namespace) -> tuple[dict[str, Any], dict[str, st
     return results, {}
 
 
+# =============================================================================
+# Opérations : Versements complémentaires, Arbitrages et Recherche de supports
+# =============================================================================
+
+
+def _resolve_full_contract_ref(selection: dict[str, Any]) -> str:
+    """Retourne l'identifiant complet du contrat (ex: '9E 269197960') si disponible."""
+    df_sel = selection.get("df_contrat_selected")
+    if isinstance(df_sel, pd.DataFrame) and not df_sel.empty and "Identifiant du contrat" in df_sel.columns:
+        raw_id = str(df_sel["Identifiant du contrat"].iloc[0] or "").strip()
+        if raw_id and raw_id.lower() not in ("nan", "none"):
+            return raw_id
+    return str(selection.get("contrat_num") or "").strip()
+
+
+def _load_catalogue_funds() -> list[dict[str, str]]:
+    """Charge le catalogue des supports configuré dans `defaults/fonds_catalogue.json`."""
+    cat_path = PROJECT_ROOT / "defaults" / "fonds_catalogue.json"
+    if not cat_path.exists():
+        return []
+    try:
+        data = json.loads(cat_path.read_text(encoding="utf-8"))
+        if isinstance(data, list):
+            return [
+                {
+                    "nom": str(item.get("Nom", "")).strip(),
+                    "isin": str(item.get("Code ISIN", "")).strip().upper(),
+                }
+                for item in data
+                if item.get("Nom") or item.get("Code ISIN")
+            ]
+    except (OSError, json.JSONDecodeError):
+        pass
+    return []
+
+
+def _infer_support_type(isin: str, nom: str, current_type: str = "") -> str:
+    """Déduit un libellé de type raisonnable lorsque celui-ci n'est pas fourni."""
+    clean = str(current_type or "").strip()
+    if clean:
+        return clean
+    isin_u = str(isin or "").strip().upper()
+    nom_l = str(nom or "").strip().lower()
+    if isin_u in {"QUA000001322", "VIE00000CESR", "SUR000004095"} or "fonds euro" in nom_l or "actif général" in nom_l or "actif general" in nom_l:
+        return "Support en euro"
+    return "OPC"
+
+
+def _build_fund_metadata_index(
+    df_alloc_contract: pd.DataFrame,
+    df_alloc_all: pd.DataFrame,
+) -> dict[str, dict[str, str]]:
+    """Indexe `{ISIN -> {nom, type}}` par priorité : contrat -> portefeuille global -> catalogue."""
+    index: dict[str, dict[str, str]] = {}
+
+    for item in _load_catalogue_funds():
+        isin_u = item["isin"]
+        if isin_u:
+            index[isin_u] = {
+                "nom": item["nom"] or isin_u,
+                "type": _infer_support_type(isin_u, item["nom"]),
+            }
+
+    for df_src in (df_alloc_all, df_alloc_contract):
+        if not isinstance(df_src, pd.DataFrame) or df_src.empty or "Code ISIN" not in df_src.columns:
+            continue
+        for _, row in df_src.iterrows():
+            isin_u = str(row.get("Code ISIN") or "").strip().upper()
+            if not isin_u:
+                continue
+            nom = str(row.get("Support") or "").strip()
+            typ = str(row.get("Type") or "").strip()
+            index[isin_u] = {
+                "nom": nom or index.get(isin_u, {}).get("nom") or isin_u,
+                "type": _infer_support_type(isin_u, nom, typ or index.get(isin_u, {}).get("type", "")),
+            }
+    return index
+
+
+def _extract_contract_allocation_rows(df_alloc_contract: pd.DataFrame) -> list[dict[str, Any]]:
+    """Retourne les lignes actuelles du contrat normalisées avec encours et poids."""
+    if not isinstance(df_alloc_contract, pd.DataFrame) or df_alloc_contract.empty:
+        return []
+    work = df_alloc_contract.copy()
+    work["Encours_num"] = to_numeric_amount(work["Encours en €"]).fillna(0.0)
+    total_enc = float(work[work["Encours_num"] > 0]["Encours_num"].sum())
+    rows: list[dict[str, Any]] = []
+    for _, row in work.sort_values("Encours_num", ascending=False).iterrows():
+        enc = float(row.get("Encours_num") or 0.0)
+        rows.append(
+            {
+                "support": str(row.get("Support") or "").strip(),
+                "isin": str(row.get("Code ISIN") or "").strip().upper(),
+                "type": str(row.get("Type") or "").strip(),
+                "encours": round(enc, 2),
+                "poids_pct": round((enc / total_enc * 100.0) if total_enc > 0 and enc > 0 else 0.0, 2),
+            }
+        )
+    return rows
+
+
+def _parse_fund_alloc_args(
+    spec_list: list[str] | None,
+    json_arg: str | None,
+    fund_index: dict[str, dict[str, str]],
+    flag_name: str,
+) -> list[dict[str, Any]]:
+    """
+    Parse les spécifications CLI (`ISIN=PCT`, `ISIN:PCT`, `ISIN=PCT:Libellé`)
+    et/ou `--...-json` (`[{...}]` ou `@fichier.json`).
+    """
+    parsed: list[dict[str, Any]] = []
+
+    if json_arg:
+        raw_text = json_arg.strip()
+        if raw_text.startswith("@"):
+            json_path = Path(raw_text[1:]).expanduser()
+            if not json_path.exists():
+                raise ValueError(f"Fichier JSON introuvable pour {flag_name} : {json_path}")
+            raw_text = json_path.read_text(encoding="utf-8")
+        try:
+            loaded = json.loads(raw_text)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"JSON invalide pour {flag_name} : {exc}") from exc
+        if not isinstance(loaded, list):
+            raise ValueError(f"Le contenu JSON de {flag_name} doit être une liste d'objets.")
+        for item in loaded:
+            if not isinstance(item, dict):
+                raise ValueError(f"Élément invalide dans {flag_name} : attendu un objet JSON.")
+            isin_u = str(item.get("isin") or item.get("code_isin") or item.get("Code ISIN") or "").strip().upper()
+            pct_raw = item.get("pourcentage", item.get("pct"))
+            try:
+                pct_val = float(str(pct_raw).replace(",", "."))
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"Pourcentage invalide dans {flag_name} pour '{isin_u or item}': {pct_raw}") from exc
+            if pct_val <= 0:
+                raise ValueError(f"Le pourcentage dans {flag_name} pour '{isin_u}' doit être > 0 (reçu {pct_val}).")
+            meta = fund_index.get(isin_u, {})
+            nom = str(item.get("nom") or item.get("support") or meta.get("nom") or isin_u).strip()
+            typ = _infer_support_type(isin_u, nom, str(item.get("type") or meta.get("type") or ""))
+            parsed.append({"isin": isin_u, "nom": nom, "type": typ, "pourcentage": round(pct_val, 4)})
+
+    for spec in (spec_list or []):
+        raw = str(spec or "").strip()
+        if not raw:
+            continue
+        if "=" in raw:
+            isin_part, rest = raw.split("=", 1)
+            if ":" in rest:
+                pct_part, label_part = rest.split(":", 1)
+            else:
+                pct_part, label_part = rest, ""
+        elif ":" in raw:
+            parts = raw.split(":", 2)
+            isin_part = parts[0]
+            pct_part = parts[1] if len(parts) > 1 else ""
+            label_part = parts[2] if len(parts) > 2 else ""
+        else:
+            raise ValueError(
+                f"Format invalide pour {flag_name} '{raw}'. Format attendu : ISIN=PCT (ex: QUA000001322=50)."
+            )
+
+        isin_u = isin_part.strip().upper()
+        if not isin_u:
+            raise ValueError(f"Code ISIN vide dans {flag_name} '{raw}'.")
+        try:
+            pct_val = float(pct_part.strip().rstrip("%").replace(",", "."))
+        except ValueError as exc:
+            raise ValueError(f"Pourcentage invalide dans {flag_name} '{raw}'.") from exc
+        if pct_val <= 0:
+            raise ValueError(f"Le pourcentage dans {flag_name} pour '{isin_u}' doit être > 0 (reçu {pct_val}).")
+
+        meta = fund_index.get(isin_u, {})
+        nom = label_part.strip() or meta.get("nom") or isin_u
+        typ = _infer_support_type(isin_u, nom, meta.get("type", ""))
+        parsed.append({"isin": isin_u, "nom": nom, "type": typ, "pourcentage": round(pct_val, 4)})
+
+    return parsed
+
+
+def _build_prorata_alloc(df_alloc_contract: pd.DataFrame) -> list[dict[str, Any]]:
+    """Construit une allocation normalisée à 100 % au prorata des encours positifs du contrat."""
+    rows = [r for r in _extract_contract_allocation_rows(df_alloc_contract) if r["encours"] > 0 and r["isin"]]
+    if not rows:
+        raise ValueError("Aucun support avec un encours positif et un code ISIN pour calculer le prorata.")
+    total_enc = sum(r["encours"] for r in rows)
+    scaled = [round(r["encours"] / total_enc * 100.0, 2) for r in rows]
+    diff = round(100.0 - sum(scaled), 2)
+    if diff != 0.0:
+        idx_max = max(range(len(scaled)), key=lambda i: scaled[i])
+        scaled[idx_max] = round(scaled[idx_max] + diff, 2)
+    return [
+        {
+            "isin": r["isin"],
+            "nom": r["support"] or r["isin"],
+            "type": _infer_support_type(r["isin"], r["support"], r["type"]),
+            "pourcentage": pct,
+        }
+        for r, pct in zip(rows, scaled)
+        if pct > 0
+    ]
+
+
+def _build_divest_all_alloc(df_alloc_contract: pd.DataFrame) -> list[dict[str, Any]]:
+    """Construit une liste de désinvestissement à 100 % sur tous les supports à encours positif."""
+    rows = [r for r in _extract_contract_allocation_rows(df_alloc_contract) if r["encours"] > 0 and r["isin"]]
+    if not rows:
+        raise ValueError("Aucun support avec un encours positif à désinvestir sur ce contrat.")
+    return [
+        {
+            "isin": r["isin"],
+            "nom": r["support"] or r["isin"],
+            "type": _infer_support_type(r["isin"], r["support"], r["type"]),
+            "pourcentage": 100.0,
+        }
+        for r in rows
+    ]
+
+
+def _resolve_local_sim_key(by_isin: dict[str, dict[str, Any]], fund: dict[str, Any]) -> str:
+    """Résout la clé locale existante (y compris alias fonds euros QUA000001322 <-> VIE00000CESR/SUR000004095)."""
+    key = fund["isin"] or fund["nom"]
+    if key in by_isin:
+        return key
+    isin_u = str(fund.get("isin") or "").strip().upper()
+    typ_l = str(fund.get("type") or "").strip().lower()
+    if isin_u in {"QUA000001322", "VIE00000CESR", "SUR000004095"} or "euro" in typ_l:
+        for k, row in by_isin.items():
+            r_isin = str(row.get("isin") or "").strip().upper()
+            r_typ = str(row.get("type") or "").strip().lower()
+            if r_isin in {"QUA000001322", "VIE00000CESR", "SUR000004095"} or "euro" in r_typ:
+                return k
+    return key
+
+
+def _simulate_versement_local(
+    df_alloc_contract: pd.DataFrame,
+    montant_brut: float,
+    taux_frais: float,
+    alloc: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Calcule la projection locale Avant / Après d'un versement complémentaire."""
+    gross = round(float(montant_brut), 2)
+    fee_rate = round(float(taux_frais), 2)
+    if gross <= 0:
+        raise ValueError("Le montant brut (--montant) doit être strictement positif.")
+    if fee_rate < 0 or fee_rate >= 100:
+        raise ValueError("Le taux de frais (--frais) doit être compris entre 0 et 100 %.")
+    total_pct = round(sum(float(f["pourcentage"]) for f in alloc), 4)
+    if abs(total_pct - 100.0) > 0.05:
+        raise ValueError(f"La somme des pourcentages du versement doit valoir 100 % (actuellement {total_pct:.2f} %).")
+
+    montant_net = round(gross * (1.0 - fee_rate / 100.0), 2)
+    montant_frais = round(gross - montant_net, 2)
+
+    cur_rows = _extract_contract_allocation_rows(df_alloc_contract)
+    by_isin: dict[str, dict[str, Any]] = {}
+    for r in cur_rows:
+        key = r["isin"] or r["support"]
+        if key in by_isin:
+            by_isin[key]["encours_avant"] = round(by_isin[key]["encours_avant"] + r["encours"], 2)
+        else:
+            by_isin[key] = {
+                "support": r["support"],
+                "isin": r["isin"],
+                "type": r["type"],
+                "encours_avant": r["encours"],
+                "versement_pct": 0.0,
+                "versement_net": 0.0,
+            }
+
+    for f in alloc:
+        key = _resolve_local_sim_key(by_isin, f)
+        pct = float(f["pourcentage"])
+        add_net = round(montant_net * pct / 100.0, 2)
+        if key in by_isin:
+            by_isin[key]["versement_pct"] = round(by_isin[key]["versement_pct"] + pct, 2)
+            by_isin[key]["versement_net"] = round(by_isin[key]["versement_net"] + add_net, 2)
+        else:
+            by_isin[key] = {
+                "support": f["nom"],
+                "isin": f["isin"],
+                "type": f["type"],
+                "encours_avant": 0.0,
+                "versement_pct": round(pct, 2),
+                "versement_net": add_net,
+            }
+
+    tot_avant = round(sum(v["encours_avant"] for v in by_isin.values()), 2)
+    lines = []
+    for item in by_isin.values():
+        enc_ap = round(item["encours_avant"] + item["versement_net"], 2)
+        item["encours_apres"] = enc_ap
+        item["poids_avant_pct"] = round((item["encours_avant"] / tot_avant * 100.0) if tot_avant > 0 else 0.0, 2)
+        lines.append(item)
+    tot_apres = round(sum(v["encours_apres"] for v in lines), 2)
+    for item in lines:
+        item["poids_apres_pct"] = round((item["encours_apres"] / tot_apres * 100.0) if tot_apres > 0 else 0.0, 2)
+    lines.sort(key=lambda x: x["encours_apres"], reverse=True)
+
+    return {
+        "montant_brut": gross,
+        "taux_frais_pct": fee_rate,
+        "montant_frais": montant_frais,
+        "montant_net": montant_net,
+        "encours_avant": tot_avant,
+        "encours_apres": tot_apres,
+        "total_pct": round(total_pct, 2),
+        "lines": lines,
+    }
+
+
+def _simulate_arbitrage_local(
+    df_alloc_contract: pd.DataFrame,
+    desinvest: list[dict[str, Any]],
+    reinvest: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Calcule la simulation locale Avant / Après d'un arbitrage."""
+    if not desinvest:
+        raise ValueError("Aucun support à désinvestir n'a été spécifié (--desinvest / --desinvest-json / --desinvest-all).")
+    if not reinvest:
+        raise ValueError("Aucun support à réinvestir n'a été spécifié (--reinvest / --reinvest-json).")
+
+    for f_out in desinvest:
+        if float(f_out["pourcentage"]) > 100.0 + 1e-6:
+            raise ValueError(f"Désinvestissement > 100 % pour '{f_out['isin']}'.")
+    total_reinv_pct = round(sum(float(f["pourcentage"]) for f in reinvest), 4)
+    if abs(total_reinv_pct - 100.0) > 0.05:
+        raise ValueError(
+            f"La somme des pourcentages de réinvestissement doit valoir 100 % (actuellement {total_reinv_pct:.2f} %)."
+        )
+
+    cur_rows = _extract_contract_allocation_rows(df_alloc_contract)
+    by_isin: dict[str, dict[str, Any]] = {}
+    for r in cur_rows:
+        key = r["isin"] or r["support"]
+        if key in by_isin:
+            by_isin[key]["encours_avant"] = round(by_isin[key]["encours_avant"] + r["encours"], 2)
+        else:
+            by_isin[key] = {
+                "support": r["support"],
+                "isin": r["isin"],
+                "type": r["type"],
+                "encours_avant": r["encours"],
+                "desinvest_pct": 0.0,
+                "montant_desinvesti": 0.0,
+                "reinvest_pct": 0.0,
+                "montant_reinvesti": 0.0,
+            }
+
+    for f_out in desinvest:
+        key = _resolve_local_sim_key(by_isin, f_out)
+        if key not in by_isin:
+            by_isin[key] = {
+                "support": f_out["nom"],
+                "isin": f_out["isin"],
+                "type": f_out["type"],
+                "encours_avant": 0.0,
+                "desinvest_pct": 0.0,
+                "montant_desinvesti": 0.0,
+                "reinvest_pct": 0.0,
+                "montant_reinvesti": 0.0,
+            }
+        pct = min(100.0, round(by_isin[key]["desinvest_pct"] + float(f_out["pourcentage"]), 2))
+        by_isin[key]["desinvest_pct"] = pct
+        by_isin[key]["montant_desinvesti"] = round(by_isin[key]["encours_avant"] * pct / 100.0, 2)
+
+    montant_arbitre = round(sum(v["montant_desinvesti"] for v in by_isin.values()), 2)
+
+    for f_in in reinvest:
+        key = _resolve_local_sim_key(by_isin, f_in)
+        pct = float(f_in["pourcentage"])
+        add_eur = round(montant_arbitre * pct / 100.0, 2)
+        if key in by_isin:
+            by_isin[key]["reinvest_pct"] = round(by_isin[key]["reinvest_pct"] + pct, 2)
+            by_isin[key]["montant_reinvesti"] = round(by_isin[key]["montant_reinvesti"] + add_eur, 2)
+        else:
+            by_isin[key] = {
+                "support": f_in["nom"],
+                "isin": f_in["isin"],
+                "type": f_in["type"],
+                "encours_avant": 0.0,
+                "desinvest_pct": 0.0,
+                "montant_desinvesti": 0.0,
+                "reinvest_pct": round(pct, 2),
+                "montant_reinvesti": add_eur,
+            }
+
+    tot_avant = round(sum(v["encours_avant"] for v in by_isin.values()), 2)
+    lines = []
+    for item in by_isin.values():
+        enc_ap = round(max(0.0, item["encours_avant"] - item["montant_desinvesti"]) + item["montant_reinvesti"], 2)
+        item["encours_apres"] = enc_ap
+        item["poids_avant_pct"] = round((item["encours_avant"] / tot_avant * 100.0) if tot_avant > 0 else 0.0, 2)
+        lines.append(item)
+    tot_apres = round(sum(v["encours_apres"] for v in lines), 2)
+    for item in lines:
+        item["poids_apres_pct"] = round((item["encours_apres"] / tot_apres * 100.0) if tot_apres > 0 else 0.0, 2)
+    lines.sort(key=lambda x: x["encours_apres"], reverse=True)
+
+    return {
+        "montant_arbitre_estime": montant_arbitre,
+        "total_reinvest_pct": round(total_reinv_pct, 2),
+        "encours_avant": tot_avant,
+        "encours_apres": tot_apres,
+        "lines": lines,
+    }
+
+
+def _require_proxeema_creds() -> tuple[str, str]:
+    creds = load_proxeema_credentials()
+    if not creds.get("username") or not creds.get("password"):
+        raise RuntimeError(
+            "Identifiants Proxeema/Quantalys absents du coffre ~/.01_suivi_av_per/proxeema_credentials.enc"
+        )
+    return creds["username"], creds["password"]
+
+
+def _require_suravenir_creds() -> tuple[str, str]:
+    creds = load_suravenir_credentials()
+    if not creds.get("username") or not creds.get("password"):
+        raise RuntimeError(
+            "Identifiants Suravenir Oriadys absents du coffre ~/.01_suivi_av_per/suravenir_credentials.enc"
+        )
+    return creds["username"], creds["password"]
+
+
+def _strip_binary_fields(result: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in result.items() if k not in ("pdf_bytes", "edition_pdf_bytes")}
+
+
+def _resolve_pdf_output_path(path_arg: str, default_dir: Path, default_filename: str) -> Path:
+    if path_arg.strip().lower() == "auto":
+        return (default_dir / default_filename).resolve()
+    p = Path(path_arg).expanduser().resolve()
+    if p.exists() and p.is_dir():
+        return p / default_filename
+    return p
+
+
+def _handle_versement_context(args: argparse.Namespace) -> tuple[dict[str, Any], dict[str, str]]:
+    dataset = load_suivi_dataset(demo_mode=args.demo, include_history=False)
+    selection = resolve_contract_selection(dataset, client=args.client, contrat=args.contrat)
+    full_ref = _resolve_full_contract_ref(selection)
+    is_suravenir = "SURAVENIR" in selection["partenaire"].upper()
+
+    out: dict[str, Any] = {
+        "contract": {
+            "client_name": selection["client_name"],
+            "contrat_num": selection["contrat_num"],
+            "full_contract_ref": full_ref,
+            "enveloppe": selection["enveloppe"],
+            "contrat": selection["contrat_label"],
+            "partenaire": selection["partenaire"],
+            "is_per": selection["is_per"],
+        },
+        "local_allocation": _extract_contract_allocation_rows(selection["df_allocations_client"]),
+    }
+
+    fetch_sura = (args.suravenir or is_suravenir) and not args.no_suravenir and not args.demo
+    if fetch_sura:
+        if not is_suravenir:
+            raise ValueError(f"Contrat non Suravenir ({selection['partenaire']}) : impossible de lire Oriadys.")
+        su_user, su_pass = _require_suravenir_creds()
+        print(f"[suravenir] Lecture contexte VE pour {full_ref}...", file=sys.stderr, flush=True)
+        out["suravenir_context"] = fetch_suravenir_ve_context(su_user, su_pass, full_ref)
+
+    if args.quantalys:
+        if args.demo:
+            raise ValueError("--quantalys indisponible en mode --demo.")
+        pu, pp = _require_proxeema_creds()
+        print(f"[quantalys] Lecture allocation pour {full_ref}...", file=sys.stderr, flush=True)
+        out["quantalys_context"] = import_quantalys_contract_allocation(pu, pp, full_ref)
+
+    return out, {}
+
+
+def _handle_versement(args: argparse.Namespace) -> tuple[dict[str, Any], dict[str, str]]:
+    dataset = load_suivi_dataset(demo_mode=args.demo, include_history=False)
+    selection = resolve_contract_selection(dataset, client=args.client, contrat=args.contrat)
+    full_ref = _resolve_full_contract_ref(selection)
+    df_alloc_cli = selection["df_allocations_client"]
+    df_alloc_all = dataset["df_allocations"]
+    is_suravenir = "SURAVENIR" in selection["partenaire"].upper()
+
+    fund_index = _build_fund_metadata_index(df_alloc_cli, df_alloc_all)
+    if args.prorata:
+        if args.alloc or args.alloc_json:
+            raise ValueError("Ne combinez pas --prorata avec --alloc ou --alloc-json.")
+        alloc = _build_prorata_alloc(df_alloc_cli)
+    else:
+        alloc = _parse_fund_alloc_args(args.alloc, args.alloc_json, fund_index, "--alloc")
+        if not alloc:
+            raise ValueError("Précisez la répartition du versement avec --alloc ISIN=PCT, --alloc-json ou --prorata.")
+
+    if args.attach_annexe and not args.annexe_pdf:
+        raise ValueError("L'option --attach-annexe nécessite --annexe-pdf pour générer l'annexe PDF à joindre.")
+
+    local_sim = _simulate_versement_local(df_alloc_cli, args.montant, args.frais, alloc)
+    artifacts: dict[str, Any] = {}
+    out: dict[str, Any] = {
+        "contract": {
+            "client_name": selection["client_name"],
+            "contrat_num": selection["contrat_num"],
+            "full_contract_ref": full_ref,
+            "enveloppe": selection["enveloppe"],
+            "contrat": selection["contrat_label"],
+            "partenaire": selection["partenaire"],
+            "is_per": selection["is_per"],
+        },
+        "repartition_demandee": alloc,
+        "local_simulation": local_sim,
+    }
+
+    annexe_bytes: bytes | None = None
+    annexe_filename: str | None = None
+    if args.annexe_pdf:
+        if args.demo:
+            raise ValueError("--annexe-pdf (Quantalys) indisponible en mode --demo.")
+        pu, pp = _require_proxeema_creds()
+        titulaire = (args.titulaire or selection["client_name"]).strip()
+
+        def _on_q_progress(step: int, total: int, msg: str) -> None:
+            print(f"[quantalys] {step}/{total} {msg}", file=sys.stderr, flush=True)
+
+        q_res = project_versement_complementaire_annexe(
+            username=pu,
+            password=pp,
+            numero_contrat=full_ref,
+            titulaire=titulaire,
+            montant_brut=float(args.montant),
+            taux_frais=float(args.frais),
+            repartition_fonds=alloc,
+            cotitulaire=args.cotitulaire or "",
+            cleanup_projection=not args.keep_projection,
+            progress_callback=_on_q_progress,
+        )
+        annexe_bytes = q_res.get("pdf_bytes")
+        annexe_filename = q_res.get("filename") or f"Annexe_Fiche_Conseil_{_slugify(full_ref)}.pdf"
+        if annexe_bytes:
+            annexe_path = _resolve_pdf_output_path(
+                args.annexe_pdf,
+                Path(BASE_EXPORTS_PATH) / "05_Annexes_Fiche_Conseil",
+                annexe_filename,
+            )
+            annexe_path.parent.mkdir(parents=True, exist_ok=True)
+            annexe_path.write_bytes(annexe_bytes)
+            artifacts["annexe_pdf"] = str(annexe_path)
+            artifacts["annexe_pdf_size_bytes"] = len(annexe_bytes)
+        out["quantalys"] = _strip_binary_fields(q_res)
+
+    run_suravenir = bool(args.suravenir or args.save)
+    if run_suravenir:
+        if args.demo:
+            raise ValueError("Les appels Oriadys Suravenir sont indisponibles en mode --demo.")
+        if not is_suravenir:
+            raise ValueError(f"Contrat non Suravenir ({selection['partenaire']}) : opération Oriadys impossible.")
+        su_user, su_pass = _require_suravenir_creds()
+        dry_run = not bool(args.save)
+
+        attachments: list[dict[str, Any]] = []
+        if not dry_run:
+            if args.attach_annexe and annexe_bytes and annexe_filename:
+                attachments.append(
+                    {"filename": annexe_filename, "content": annexe_bytes, "piece_type": "DIVERS"}
+                )
+            if args.attach_origine:
+                orig_path = Path(args.attach_origine).expanduser().resolve()
+                if not orig_path.exists():
+                    raise ValueError(f"Fichier justificatif d'origine des fonds introuvable : {orig_path}")
+                attachments.append(
+                    {
+                        "filename": orig_path.name,
+                        "content": orig_path.read_bytes(),
+                        "piece_type": "ORIGINE_FONDS",
+                    }
+                )
+
+        per_ded_arg: bool | None = None
+        if args.per_deductible:
+            per_ded_arg = True
+        elif args.no_per_deductible:
+            per_ded_arg = False
+
+        def _on_s_progress(step: int, total: int, msg: str) -> None:
+            print(f"[suravenir] {step}/{total} {msg}", file=sys.stderr, flush=True)
+
+        sura_res = prepare_and_save_suravenir_versement_draft(
+            username=su_user,
+            password=su_pass,
+            contract_reference=full_ref,
+            montant_brut=float(args.montant),
+            taux_frais=float(args.frais),
+            repartition_fonds=alloc,
+            code_motif_versement=args.motif,
+            iban_id=args.iban_id,
+            per_deductible=per_ded_arg,
+            per_code_regime_fiscal=args.per_regime,
+            attachments=attachments or None,
+            dry_run=dry_run,
+            progress_callback=_on_s_progress,
+        )
+        recap_bytes = sura_res.get("edition_pdf_bytes")
+        if args.save_recap_pdf and recap_bytes:
+            recap_name = sura_res.get("edition_pdf_filename") or f"Recapitulatif_VE_Suravenir_{_slugify(full_ref)}.pdf"
+            recap_path = _resolve_pdf_output_path(args.save_recap_pdf, Path.cwd(), recap_name)
+            recap_path.parent.mkdir(parents=True, exist_ok=True)
+            recap_path.write_bytes(recap_bytes)
+            artifacts["suravenir_recap_pdf"] = str(recap_path)
+            artifacts["suravenir_recap_pdf_size_bytes"] = len(recap_bytes)
+
+        sura_clean = _strip_binary_fields(sura_res)
+        if isinstance(sura_clean.get("save_payload_preview"), dict):
+            prev = json.loads(json.dumps(sura_clean["save_payload_preview"]))
+            if isinstance(prev.get("versement"), dict) and isinstance(prev["versement"].get("iban"), dict):
+                prev["versement"]["iban"]["numeroBban"] = "***MASKED***"
+            sura_clean["save_payload_preview"] = prev
+        out["suravenir"] = sura_clean
+
+    out["artifacts"] = artifacts
+    return out, {}
+
+
+def _handle_arbitrage_context(args: argparse.Namespace) -> tuple[dict[str, Any], dict[str, str]]:
+    dataset = load_suivi_dataset(demo_mode=args.demo, include_history=False)
+    selection = resolve_contract_selection(dataset, client=args.client, contrat=args.contrat)
+    full_ref = _resolve_full_contract_ref(selection)
+    is_suravenir = "SURAVENIR" in selection["partenaire"].upper()
+
+    out: dict[str, Any] = {
+        "contract": {
+            "client_name": selection["client_name"],
+            "contrat_num": selection["contrat_num"],
+            "full_contract_ref": full_ref,
+            "enveloppe": selection["enveloppe"],
+            "contrat": selection["contrat_label"],
+            "partenaire": selection["partenaire"],
+            "is_per": selection["is_per"],
+        },
+        "local_allocation": _extract_contract_allocation_rows(selection["df_allocations_client"]),
+    }
+
+    if is_suravenir and not args.no_suravenir and not args.demo:
+        su_user, su_pass = _require_suravenir_creds()
+        print(f"[suravenir] Lecture contexte arbitrage pour {full_ref}...", file=sys.stderr, flush=True)
+        out["suravenir_context"] = fetch_suravenir_arbitrage_context(su_user, su_pass, full_ref)
+
+    return out, {}
+
+
+def _handle_arbitrage(args: argparse.Namespace) -> tuple[dict[str, Any], dict[str, str]]:
+    dataset = load_suivi_dataset(demo_mode=args.demo, include_history=False)
+    selection = resolve_contract_selection(dataset, client=args.client, contrat=args.contrat)
+    full_ref = _resolve_full_contract_ref(selection)
+    df_alloc_cli = selection["df_allocations_client"]
+    df_alloc_all = dataset["df_allocations"]
+    is_suravenir = "SURAVENIR" in selection["partenaire"].upper()
+
+    fund_index = _build_fund_metadata_index(df_alloc_cli, df_alloc_all)
+    if args.desinvest_all:
+        if args.desinvest or args.desinvest_json:
+            raise ValueError("Ne combinez pas --desinvest-all avec --desinvest ou --desinvest-json.")
+        desinvest = _build_divest_all_alloc(df_alloc_cli)
+    else:
+        desinvest = _parse_fund_alloc_args(args.desinvest, args.desinvest_json, fund_index, "--desinvest")
+
+    reinvest = _parse_fund_alloc_args(args.reinvest, args.reinvest_json, fund_index, "--reinvest")
+    local_sim = _simulate_arbitrage_local(df_alloc_cli, desinvest, reinvest)
+    artifacts: dict[str, Any] = {}
+
+    out: dict[str, Any] = {
+        "contract": {
+            "client_name": selection["client_name"],
+            "contrat_num": selection["contrat_num"],
+            "full_contract_ref": full_ref,
+            "enveloppe": selection["enveloppe"],
+            "contrat": selection["contrat_label"],
+            "partenaire": selection["partenaire"],
+            "is_per": selection["is_per"],
+        },
+        "desinvestissement_demande": desinvest,
+        "reinvestissement_demande": reinvest,
+        "local_simulation": local_sim,
+    }
+
+    run_suravenir = bool(args.suravenir or args.save)
+    if run_suravenir:
+        if args.demo:
+            raise ValueError("Les appels Oriadys Suravenir sont indisponibles en mode --demo.")
+        if not is_suravenir:
+            raise ValueError(f"Contrat non Suravenir ({selection['partenaire']}) : arbitrage Oriadys impossible.")
+        su_user, su_pass = _require_suravenir_creds()
+        dry_run = not bool(args.save)
+
+        def _on_arb_progress(step: int, total: int, msg: str) -> None:
+            print(f"[suravenir-arb] {step}/{total} {msg}", file=sys.stderr, flush=True)
+
+        sura_res = prepare_and_save_suravenir_arbitrage_draft(
+            username=su_user,
+            password=su_pass,
+            contract_reference=full_ref,
+            supports_desinvestissement=desinvest,
+            supports_reinvestissement=reinvest,
+            arbitrage_gratuit=bool(args.gratuit),
+            dry_run=dry_run,
+            progress_callback=_on_arb_progress,
+        )
+        recap_bytes = sura_res.get("edition_pdf_bytes")
+        if args.save_recap_pdf and recap_bytes:
+            recap_name = sura_res.get("edition_pdf_filename") or f"Recapitulatif_Arbitrage_Suravenir_{_slugify(full_ref)}.pdf"
+            recap_path = _resolve_pdf_output_path(args.save_recap_pdf, Path.cwd(), recap_name)
+            recap_path.parent.mkdir(parents=True, exist_ok=True)
+            recap_path.write_bytes(recap_bytes)
+            artifacts["suravenir_recap_pdf"] = str(recap_path)
+            artifacts["suravenir_recap_pdf_size_bytes"] = len(recap_bytes)
+
+        out["suravenir"] = _strip_binary_fields(sura_res)
+
+    out["artifacts"] = artifacts
+    return out, {}
+
+
+def _handle_sync_apicil(args: argparse.Namespace) -> tuple[dict[str, Any], dict[str, str]]:
+    """Synchronise l'historique des versements, frais et mouvements de tous les contrats APICIL."""
+    ap_creds = load_apicil_credentials()
+    if not ap_creds.get("username") or not ap_creds.get("password"):
+        raise RuntimeError(
+            "Identifiants APICIL absents du coffre ~/.01_suivi_av_per/apicil_credentials.enc"
+        )
+
+    if args.resend_otp:
+        print("[apicil] Renvoi du code de sécurité 2FA...", file=sys.stderr, flush=True)
+        resend_res = resend_apicil_otp(ap_creds["username"], ap_creds["password"])
+        return {"resent": True, "response": resend_res}, {}
+
+    remember_device = not bool(args.no_remember)
+
+    def _on_ap_progress(idx: int, total: int, cid: str, titulaire: str) -> None:
+        print(f"[apicil] {idx}/{total} {cid} ({titulaire})", file=sys.stderr, flush=True)
+
+    res = fetch_and_save_apicil_operations(
+        apicil_username=ap_creds["username"],
+        apicil_password=ap_creds["password"],
+        otp=args.otp,
+        remember_device=remember_device,
+        progress_callback=_on_ap_progress,
+    )
+    return {
+        "total": res.get("total", 0),
+        "synced_count": len(res.get("synced") or []),
+        "errors_count": len(res.get("errors") or []),
+        "trusted_device_saved": bool(res.get("trusted_device_saved")),
+        "operations_path": str(res["operations_path"]) if res.get("operations_path") else None,
+        "synced": res.get("synced") or [],
+        "errors": res.get("errors") or [],
+    }, {}
+
+
+def _simulate_arbitrage_progressif_local(
+    df_alloc_contract: pd.DataFrame,
+    source_query: str | None,
+    reinvest: list[dict[str, Any]],
+    montant_echeance: float,
+    nb_echeances: int,
+    periodicite: str,
+) -> dict[str, Any]:
+    """Calcule la simulation locale d'un arbitrage progressif."""
+    cur_rows = _extract_contract_allocation_rows(df_alloc_contract)
+    if not cur_rows:
+        raise ValueError("Ce contrat ne contient aucune ligne valorisée.")
+
+    src_row = None
+    if source_query:
+        q_up = source_query.strip().upper()
+        for r in cur_rows:
+            if (r.get("isin") or "").upper() == q_up or q_up in (r.get("support") or "").upper():
+                src_row = r
+                break
+        if src_row is None:
+            raise ValueError(f"Support source '{source_query}' introuvable sur ce contrat.")
+    else:
+        for r in cur_rows:
+            if "euro" in (r.get("type") or "").lower() or "monet" in (r.get("type") or "").lower():
+                src_row = r
+                break
+        if src_row is None:
+            src_row = max(cur_rows, key=lambda x: x["encours"])
+
+    if not reinvest:
+        raise ValueError("Spécifiez au moins un support cible via --reinvest ISIN=PCT ou --reinvest-json.")
+    total_reinv_pct = round(sum(float(f["pourcentage"]) for f in reinvest), 4)
+    if abs(total_reinv_pct - 100.0) > 0.05:
+        raise ValueError(f"La somme des pourcentages cibles doit valoir 100 % (actuellement {total_reinv_pct:.2f} %).")
+
+    amt_ech = round(float(montant_echeance), 2)
+    nb_ech = int(nb_echeances)
+    if amt_ech <= 0 or nb_ech < 2:
+        raise ValueError("--montant-echeance doit être > 0 et --nb-echeances >= 2.")
+
+    src_encours = float(src_row["encours"])
+    total_prog = round(min(amt_ech * nb_ech, src_encours), 2)
+    total_pct_src = round((total_prog / src_encours * 100.0) if src_encours > 0 else 0.0, 2)
+    if total_pct_src <= 0:
+        raise ValueError("L'encours du support source est nul.")
+
+    desinvest = [
+        {
+            "nom": src_row["support"],
+            "isin": src_row["isin"],
+            "type": src_row["type"],
+            "pourcentage": min(100.0, total_pct_src),
+        }
+    ]
+    sim_alloc = _simulate_arbitrage_local(df_alloc_contract, desinvest, reinvest)
+    return {
+        "source": src_row,
+        "periodicite": periodicite,
+        "montant_echeance": amt_ech,
+        "nb_echeances": nb_ech,
+        "montant_total_programme": round(amt_ech * nb_ech, 2),
+        "montant_total_effectif": total_prog,
+        "pct_source_arbitre": min(100.0, total_pct_src),
+        "allocation_apres": sim_alloc,
+    }
+
+
+def _handle_arbitrage_progressif(args: argparse.Namespace) -> tuple[dict[str, Any], dict[str, str]]:
+    """Simule un arbitrage progressif et prépare/crée le Formulaire E-Signature Suravenir (IPRO1)."""
+    dataset = load_suivi_dataset(demo_mode=args.demo, include_history=False)
+    selection = resolve_contract_selection(dataset, client=args.client, contrat=args.contrat)
+    full_ref = _resolve_full_contract_ref(selection)
+    df_alloc_cli = selection["df_allocations_client"]
+    df_alloc_all = dataset["df_allocations"]
+    is_suravenir = "SURAVENIR" in selection["partenaire"].upper()
+
+    out: dict[str, Any] = {
+        "contract": {
+            "client_name": selection["client_name"],
+            "contrat_num": selection["contrat_num"],
+            "full_contract_ref": full_ref,
+            "enveloppe": selection["enveloppe"],
+            "contrat": selection["contrat_label"],
+            "partenaire": selection["partenaire"],
+            "is_per": selection["is_per"],
+        },
+        "motif_code": "IPRO1",
+    }
+
+    if args.reinvest or args.reinvest_json:
+        fund_index = _build_fund_metadata_index(df_alloc_cli, df_alloc_all)
+        reinvest = _parse_fund_alloc_args(None, args.reinvest_json, fund_index, "--reinvest") if args.reinvest_json and not args.reinvest else _parse_fund_alloc_args(args.reinvest, args.reinvest_json, fund_index, "--reinvest")
+        out["reinvestissement_demande"] = reinvest
+        out["local_simulation"] = _simulate_arbitrage_progressif_local(
+            df_alloc_cli,
+            source_query=args.source,
+            reinvest=reinvest,
+            montant_echeance=args.montant_echeance,
+            nb_echeances=args.nb_echeances,
+            periodicite=args.periodicite,
+        )
+
+    run_eform = bool(args.eform or args.create)
+    if run_eform or args.followups:
+        if args.demo:
+            raise ValueError("Les appels Oriadys Suravenir sont indisponibles en mode --demo.")
+        if not is_suravenir:
+            raise ValueError(f"Contrat non Suravenir ({selection['partenaire']}) : Formulaire E-Signature impossible.")
+        su_user, su_pass = _require_suravenir_creds()
+
+        if run_eform:
+            dry_run = not bool(args.create)
+
+            def _on_ef_progress(step: int, total: int, msg: str) -> None:
+                print(f"[suravenir-eform] {step}/{total} {msg}", file=sys.stderr, flush=True)
+
+            out["eform"] = create_suravenir_eform_envelope(
+                username=su_user,
+                password=su_pass,
+                contract_reference=full_ref,
+                motif_code="IPRO1",
+                dry_run=dry_run,
+                progress_callback=_on_ef_progress,
+            )
+
+        if args.followups:
+            out["followups"] = fetch_suravenir_eform_followups(
+                username=su_user,
+                password=su_pass,
+                form_type="SE",
+                contract_reference=full_ref,
+            )
+
+    return out, {}
+
+
+def _handle_search_funds(args: argparse.Namespace) -> tuple[dict[str, Any], dict[str, str]]:
+    query = str(args.query or "").strip()
+    if not query:
+        raise ValueError("La requête --query est requise.")
+    q_low = query.lower()
+    limit = max(1, int(args.limit or 25))
+    source = args.source
+
+    out: dict[str, Any] = {"query": query, "source": source}
+
+    if source in ("local", "catalogue", "all"):
+        cat_hits = [
+            it
+            for it in _load_catalogue_funds()
+            if q_low in it["nom"].lower() or q_low in it["isin"].lower()
+        ][:limit]
+        out["catalogue"] = cat_hits
+
+    if source in ("local", "portfolio", "all"):
+        dataset = load_suivi_dataset(demo_mode=args.demo, include_history=False)
+        df_alloc = dataset["df_allocations"]
+        port_hits: list[dict[str, str]] = []
+        if not df_alloc.empty:
+            sub = df_alloc[["Support", "Code ISIN", "Type"]].dropna(subset=["Support"]).drop_duplicates()
+            mask = (
+                sub["Support"].astype(str).str.lower().str.contains(re.escape(q_low), na=False)
+                | sub["Code ISIN"].astype(str).str.lower().str.contains(re.escape(q_low), na=False)
+            )
+            for _, row in sub[mask].sort_values("Support").head(limit).iterrows():
+                port_hits.append(
+                    {
+                        "nom": str(row["Support"]).strip(),
+                        "isin": str(row["Code ISIN"]).strip().upper(),
+                        "type": str(row["Type"]).strip(),
+                    }
+                )
+        out["portfolio"] = port_hits
+
+    if source in ("quantalys", "all"):
+        if args.demo:
+            raise ValueError("La recherche Quantalys en direct est indisponible en mode --demo.")
+        pu, pp = _require_proxeema_creds()
+        print(f"[quantalys] Recherche '{query}'...", file=sys.stderr, flush=True)
+        out["quantalys"] = search_quantalys_funds(
+            pu,
+            pp,
+            query,
+            id_contrat=args.id_contrat,
+            limit=limit,
+        )
+
+    return out, {}
+
+
 def _build_parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--demo", action="store_true", help="Utilise les exports CSV de démonstration.")
@@ -1240,7 +2207,10 @@ def _build_parser() -> argparse.ArgumentParser:
     contract_sel.add_argument("--contrat", type=str, default=None, help="Numéro du contrat (brut ou normalisé).")
 
     parser = argparse.ArgumentParser(
-        description="CLI Suivi AV/PER — Analyses contrats clients, graphiques PNG et bilans PowerPoint."
+        description=(
+            "CLI Suivi AV/PER — Analyses contrats clients, graphiques PNG, bilans PowerPoint, "
+            "versements complémentaires et arbitrages (Quantalys & Suravenir)."
+        )
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -1302,6 +2272,139 @@ def _build_parser() -> argparse.ArgumentParser:
     p_sync.add_argument("--allocation-name", type=str, default="Top 10 test", help="Nom de l'allocation Optimiz-Portfolio.")
     p_sync.add_argument("--include-structured", action="store_true", help="Inclut les produits structurés dans Quantalys.")
 
+    p_sync_ap = sub.add_parser(
+        "sync-apicil",
+        parents=[common],
+        help="Synchronise l'historique des versements, frais et mouvements APICIL dans apicil_operations.json.",
+    )
+    p_sync_ap.add_argument("--otp", type=str, default=None, help="Code de sécurité 2FA APICIL reçu par email/SMS.")
+    p_sync_ap.add_argument("--no-remember", action="store_true", help="Ne pas mémoriser l'appareil de confiance (90 j).")
+    p_sync_ap.add_argument("--resend-otp", action="store_true", help="Renvoie uniquement un code de sécurité 2FA APICIL.")
+
+    p_vctx = sub.add_parser(
+        "versement-context",
+        parents=[common, contract_sel],
+        help="Charge le contexte d'un versement complémentaire (local, Suravenir IBAN/motifs, Quantalys).",
+    )
+    p_vctx.add_argument("--quantalys", action="store_true", help="Charge aussi l'allocation depuis Optimiz-Portfolio.")
+    p_vctx.add_argument("--suravenir", action="store_true", help="Force la lecture du contexte Oriadys Suravenir.")
+    p_vctx.add_argument("--no-suravenir", action="store_true", help="Ne pas interroger Oriadys Suravenir.")
+
+    p_vc = sub.add_parser(
+        "versement",
+        parents=[common, contract_sel],
+        help="Simule un versement complémentaire, génère l'Annexe Quantalys PDF et prépare/sauvegarde sur Suravenir.",
+    )
+    p_vc.add_argument("--montant", type=float, required=True, help="Montant brut du versement (€).")
+    p_vc.add_argument("--frais", type=float, default=0.0, help="Taux de frais d'entrée (%%, défaut: 0.0).")
+    p_vc.add_argument(
+        "--alloc",
+        action="append",
+        default=None,
+        help="Répartition par support au format ISIN=PCT (ex: --alloc QUA000001322=50). Répétable.",
+    )
+    p_vc.add_argument("--alloc-json", type=str, default=None, help="Répartition JSON ou @fichier.json.")
+    p_vc.add_argument("--prorata", action="store_true", help="Ventile au prorata des encours actuels du contrat.")
+    p_vc.add_argument("--annexe-pdf", type=str, default=None, help="Chemin du PDF Annexe Quantalys à générer (ou 'auto').")
+    p_vc.add_argument("--titulaire", type=str, default=None, help="Nom du titulaire pour l'Annexe Quantalys.")
+    p_vc.add_argument("--cotitulaire", type=str, default="", help="Co-titulaire éventuel pour l'Annexe.")
+    p_vc.add_argument("--keep-projection", action="store_true", help="Conserve la projection temporaire dans Optimiz-Portfolio.")
+    p_vc.add_argument("--suravenir", action="store_true", help="Contrôle l'opération sur Oriadys Suravenir (dry-run par défaut).")
+    p_vc.add_argument(
+        "--save",
+        action="store_true",
+        help="Enregistre réellement en attente sur Suravenir (MISE_EN_ATTENTE, jamais envoyé au client).",
+    )
+    p_vc.add_argument("--motif", type=str, default="22", help="Code motif versement Suravenir (défaut: 22).")
+    p_vc.add_argument("--iban-id", type=str, default=None, help="idIban Suravenir à utiliser.")
+    per_grp = p_vc.add_mutually_exclusive_group()
+    per_grp.add_argument("--per-deductible", action="store_true", help="Force déductibilité PER = True.")
+    per_grp.add_argument("--no-per-deductible", action="store_true", help="Force déductibilité PER = False.")
+    p_vc.add_argument("--per-regime", type=str, default=None, help="Code régime fiscal PER (ex: 1, 2, 3).")
+    p_vc.add_argument("--attach-annexe", action="store_true", help="Joint l'Annexe Quantalys PDF lors du --save Suravenir.")
+    p_vc.add_argument("--attach-origine", type=str, default=None, help="Chemin PDF justificatif d'origine des fonds.")
+    p_vc.add_argument("--save-recap-pdf", type=str, default=None, help="Chemin où enregistrer le récapitulatif PDF Suravenir (ou 'auto').")
+
+    p_actx = sub.add_parser(
+        "arbitrage-context",
+        parents=[common, contract_sel],
+        help="Charge le contexte d'arbitrage (allocation locale et soldes arbitrables/gratuités Oriadys Suravenir).",
+    )
+    p_actx.add_argument("--no-suravenir", action="store_true", help="Ne pas interroger Oriadys Suravenir.")
+
+    p_arb = sub.add_parser(
+        "arbitrage",
+        parents=[common, contract_sel],
+        help="Simule un arbitrage et contrôle/sauvegarde en attente (MISE_EN_ATTENTE) sur Suravenir.",
+    )
+    p_arb.add_argument(
+        "--desinvest",
+        action="append",
+        default=None,
+        help="Support à désinvestir au format ISIN=PCT (0-100 %% de la ligne). Répétable.",
+    )
+    p_arb.add_argument("--desinvest-json", type=str, default=None, help="Désinvestissement JSON ou @fichier.json.")
+    p_arb.add_argument("--desinvest-all", action="store_true", help="Désinvestit 100 %% de chaque ligne du contrat.")
+    p_arb.add_argument(
+        "--reinvest",
+        action="append",
+        default=None,
+        help="Support à réinvestir au format ISIN=PCT (somme = 100 %%). Répétable.",
+    )
+    p_arb.add_argument("--reinvest-json", type=str, default=None, help="Réinvestissement JSON ou @fichier.json.")
+    p_arb.add_argument("--suravenir", action="store_true", help="Contrôle l'arbitrage sur Oriadys Suravenir (dry-run par défaut).")
+    p_arb.add_argument(
+        "--save",
+        action="store_true",
+        help="Enregistre réellement l'arbitrage en attente sur Suravenir (MISE_EN_ATTENTE, jamais envoyé au client).",
+    )
+    p_arb.add_argument("--gratuit", action="store_true", help="Applique la dérogation arbitrage gratuit (frais à 0 €).")
+    p_arb.add_argument("--save-recap-pdf", type=str, default=None, help="Chemin où enregistrer le récapitulatif PDF Suravenir (ou 'auto').")
+
+    p_aprog = sub.add_parser(
+        "arbitrage-progressif",
+        parents=[common, contract_sel],
+        help="Simule un arbitrage progressif et prépare/génère le Formulaire E-Signature Suravenir (IPRO1).",
+    )
+    p_aprog.add_argument("--source", type=str, default=None, help="Support source (ISIN ou nom). Défaut: fonds euros / monétaire.")
+    p_aprog.add_argument("--montant-echeance", type=float, default=500.0, help="Montant arbitré par échéance (€, défaut: 500).")
+    p_aprog.add_argument("--nb-echeances", type=int, default=12, help="Nombre d'échéances (défaut: 12).")
+    p_aprog.add_argument(
+        "--periodicite",
+        choices=["mensuelle", "trimestrielle", "semestrielle", "annuelle"],
+        default="mensuelle",
+        help="Périodicité du programme (défaut: mensuelle).",
+    )
+    p_aprog.add_argument(
+        "--reinvest",
+        action="append",
+        default=None,
+        help="Support cible au format ISIN=PCT (somme = 100 %%). Répétable.",
+    )
+    p_aprog.add_argument("--reinvest-json", type=str, default=None, help="Réinvestissement JSON ou @fichier.json.")
+    p_aprog.add_argument("--eform", action="store_true", help="Vérifie l'éligibilité E-Formulaire Suravenir (dry-run par défaut).")
+    p_aprog.add_argument(
+        "--create",
+        action="store_true",
+        help="Génère réellement l'enveloppe DocuSign IPRO1 sur Oriadys Formulaire E-Signature.",
+    )
+    p_aprog.add_argument("--followups", action="store_true", help="Liste les demandes E-Formulaire Suravenir du contrat.")
+
+    p_sf = sub.add_parser(
+        "search-funds",
+        parents=[common],
+        help="Recherche des supports par nom ou ISIN (catalogue, portefeuille local ou Quantalys en direct).",
+    )
+    p_sf.add_argument("--query", type=str, required=True, help="Nom de fonds ou code ISIN.")
+    p_sf.add_argument(
+        "--source",
+        choices=["local", "catalogue", "portfolio", "quantalys", "all"],
+        default="local",
+        help="Source de recherche (défaut: local = catalogue + portefeuille).",
+    )
+    p_sf.add_argument("--id-contrat", type=int, default=None, help="ID contrat Quantalys pour filtrer sur le bassin.")
+    p_sf.add_argument("--limit", type=int, default=25, help="Nombre maximal de résultats par source (défaut: 25).")
+
     return parser
 
 
@@ -1317,6 +2420,13 @@ def main() -> int:
         "projection": _handle_projection,
         "export-pptx": _handle_export_pptx,
         "sync": _handle_sync,
+        "sync-apicil": _handle_sync_apicil,
+        "versement-context": _handle_versement_context,
+        "versement": _handle_versement,
+        "arbitrage-context": _handle_arbitrage_context,
+        "arbitrage": _handle_arbitrage,
+        "arbitrage-progressif": _handle_arbitrage_progressif,
+        "search-funds": _handle_search_funds,
     }
 
     try:
@@ -1332,6 +2442,20 @@ def main() -> int:
             }
         )
         exit_code = 0
+    except ApicilOtpRequiredError as exc:
+        payload = _to_json_safe(
+            {
+                "status": "otp_required",
+                "command": args.command,
+                "error_type": "apicil_otp_required",
+                "contact": exc.contact,
+                "type_contact": exc.type_contact,
+                "period_days": exc.period_days,
+                "message": exc.message,
+                "hint": "Relancez avec --otp <CODE>",
+            }
+        )
+        exit_code = 2
     except ContractLookupError as exc:
         payload = _to_json_safe(
             {
@@ -1344,14 +2468,16 @@ def main() -> int:
         )
         exit_code = 1
     except Exception as exc:
-        payload = _to_json_safe(
-            {
-                "status": "error",
-                "command": args.command,
-                "error_type": type(exc).__name__,
-                "message": str(exc),
-            }
-        )
+        err_payload: dict[str, Any] = {
+            "status": "error",
+            "command": args.command,
+            "error_type": type(exc).__name__,
+            "message": str(exc),
+        }
+        dbg = getattr(exc, "debug_info", None)
+        if isinstance(dbg, dict) and dbg:
+            err_payload["debug_info"] = dbg
+        payload = _to_json_safe(err_payload)
         exit_code = 1
 
     json_text = json.dumps(payload, ensure_ascii=False, indent=2)

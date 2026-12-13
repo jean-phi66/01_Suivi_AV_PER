@@ -1,9 +1,28 @@
+import importlib
+import os
+import sys
+
 import streamlit as st
 from streamlit import session_state as ss
 import pandas as pd
 from config import DEMO_MODE
 
 st.set_page_config(layout="wide")
+
+
+def _reload_module_if_modified(module_name: str, force: bool = False) -> bool:
+    """Recharge un module déjà présent dans `sys.modules` si son fichier a changé sur disque."""
+    mod = sys.modules.get(module_name)
+    mod_file = getattr(mod, "__file__", None) if mod is not None else None
+    if mod is None or not mod_file or not os.path.exists(mod_file):
+        return False
+    current_mtime = os.path.getmtime(mod_file)
+    loaded_mtime = getattr(mod, "_st_loaded_mtime", None)
+    if force or loaded_mtime is None or current_mtime > loaded_mtime:
+        reloaded = importlib.reload(mod)
+        reloaded._st_loaded_mtime = os.path.getmtime(mod_file)
+        return True
+    return False
 
 # Initialise les DataFrames partages pour eviter les KeyError sur les vues chargees avant l'import.
 for key in [
@@ -88,11 +107,16 @@ projection_page = st.Page(
     icon = '📈'
 )
 
-#arbitrage_page = st.Page(
-#    page = 'views/arbitrage.py',
-#    title = "Arbitrage",
-#    icon = '✍🏼'
-#)
+arbitrage_page = st.Page(
+    page='views/arbitrage.py',
+    title="Arbitrage",
+    icon='🔀',
+)
+arbitrage_progressif_page = st.Page(
+    page='views/arbitrage_progressif.py',
+    title="Arbitrage progressif",
+    icon='⏳',
+)
 vc_page = st.Page(
     page='views/versement_complementaire.py',
     title="Versement complémentaire",
@@ -171,6 +195,8 @@ nav_items = {
     "CLIENT": [client_page, composition_page, perfo_page, projection_page],
     "OPERATIONS": [
         vc_page,
+        arbitrage_page,
+        arbitrage_progressif_page,
         *[
             page
             for page in [
@@ -192,6 +218,10 @@ nav_items = {
     "ANALYSE PDF": [tri_pdf_page],
     "PARAMETRES": [catalogue_fonds_page, typage_fonds_page, gemini_api_page],
 }
+
+_proxeema_reloaded = _reload_module_if_modified("proxeema_client")
+_reload_module_if_modified("suravenir_arbitrage_ui", force=_proxeema_reloaded)
+_reload_module_if_modified("docusign_autofill")
 
 pg = st.navigation(nav_items)
 pg.run()

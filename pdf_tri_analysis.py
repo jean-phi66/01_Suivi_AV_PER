@@ -2,10 +2,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+import json
 import math
 import re
 import shutil
 import subprocess
+from typing import Any
 
 import pandas as pd
 import PyPDF2
@@ -13,6 +15,7 @@ import PyPDF2
 
 BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_PDF_DIR = BASE_DIR / "00_Exports" / "04_Opérations"
+APICIL_OPERATIONS_FILENAME = "apicil_operations.json"
 
 DATE_PATTERN = re.compile(r"Situation de votre contrat au\s*(\d{2}/\d{2}/\d{4})", re.IGNORECASE)
 NUMBER_PATTERN = r"([0-9\s]+,\d{2})"
@@ -478,7 +481,369 @@ def analyze_contract_pdf(pdf_path: Path) -> dict[str, object]:
         "assumption_note": contract.assumption_note,
         "arbitrages_count": arbitrages_count,
         "versements_count": versements_count,
+        "source": "suravenir_pdf",
     }
+
+
+def _apicil_detect_contract_type(detail: dict[str, Any], list_item: dict[str, Any]) -> str:
+    raw = " ".join(
+        str(x or "")
+        for x in (
+            detail.get("typeProduit"),
+            detail.get("cadreFiscal"),
+            detail.get("nomContrat"),
+            list_item.get("codeTypeProduit"),
+            list_item.get("typeProduit"),
+            list_item.get("produit"),
+        )
+    ).upper()
+    if "PER" in raw or "RETRAITE" in raw:
+        return "PER"
+    if "AV" in raw.split() or "ASSURANCE" in raw or "VIE" in raw:
+        return "AV"
+    return "Inconnu"
+
+
+def _apicil_extract_subscriber_name(detail: dict[str, Any], list_item: dict[str, Any]) -> str:
+    sub = detail.get("souscripteur") if isinstance(detail.get("souscripteur"), dict) else {}
+    civilite = str(sub.get("libelleCivilite") or sub.get("civilite") or "").strip().title()
+    nom = str(sub.get("nom") or list_item.get("nom") or "").strip().title()
+    prenom = str(sub.get("prenom") or list_item.get("prenom") or "").strip().title()
+    full_name = " ".join(part for part in (civilite, nom, prenom) if part).strip()
+    return full_name or "Souscripteur inconnu"
+
+
+def parse_apicil_contract_record(
+    record: dict[str, Any],
+    source_path: Path,
+) -> tuple[ParsedContract, dict[str, Any]]:
+    """Convertit un contrat brut issu d'`apicil_operations.json` en `ParsedContract` + métriques APICIL."""
+    detail = record.get("detail") if isinstance(record.get("detail"), dict) else {}
+    list_item = record.get("list_item") if isinstance(record.get("list_item"), dict) else {}
+    indicateurs = record.get("indicateurs") if isinstance(record.get("indicateurs"), dict) else {}
+    mouvements = record.get("mouvements") if isinstance(record.get("mouvements"), list) else []
+
+    contract_number = str(
+        record.get("contratId") or detail.get("contratId") or list_item.get("contratId") or ""
+    ).strip()
+    if not contract_number:
+        raise ValueError("Identifiant contrat APICIL manquant dans apicil_operations.json")
+
+    contract_label = str(detail.get("nomContrat") or list_item.get("produit") or f"APICIL {contract_number}").strip()
+    subscriber_name = _apicil_extract_subscriber_name(detail, list_item)
+    contract_type = _apicil_detect_contract_type(detail, list_item)
+
+    opening_raw = detail.get("dateEncaissement") or detail.get("dateEffet") or detail.get("dateCreation")
+    opening_date = pd.to_datetime(opening_raw, errors="coerce") if opening_raw else None
+    if opening_date is not None and pd.isna(opening_date):
+        opening_date = None
+    elif opening_date is not None:
+        opening_date = opening_date.normalize()
+
+    val_date_raw = detail.get("dateValorisationEncours") or record.get("fetched_at")
+    valuation_date = pd.to_datetime(val_date_raw, errors="coerce")
+    if pd.isna(valuation_date):
+        valuation_date = pd.Timestamp.today()
+    valuation_date = valuation_date.tz_localize(None).normalize() if valuation_date.tzinfo else valuation_date.normalize()
+
+    valuation_amount_raw = detail.get("montantEncours")
+    if valuation_amount_raw is None:
+        valuation_amount_raw = list_item.get("encours")
+    valuation_amount = round(float(valuation_amount_raw or 0.0), 2)
+
+    rows: list[dict[str, Any]] = []
+    for mv in mouvements:
+        if not isinstance(mv, dict):
+            continue
+        raw_label = str(mv.get("typeOperation") or mv.get("typeMouvement") or "").strip()
+        upper_label = raw_label.upper()
+        if not raw_label or "ENCOURS ANNUEL" in upper_label:
+            continue
+
+        mv_date = pd.to_datetime(mv.get("dateOperation"), errors="coerce")
+        if pd.isna(mv_date):
+            continue
+        mv_date = mv_date.normalize()
+        if mv_date > valuation_date:
+            continue
+
+        raw_amount = float(mv.get("montantOperation") or 0.0)
+        subs = mv.get("sousOperations") if isinstance(mv.get("sousOperations"), list) else []
+
+        movement_type = "other"
+        operation_subtype = "Autre"
+        include_in_irr = False
+        amount_gross = round(raw_amount, 2)
+        amount_net = round(raw_amount, 2)
+        fees_amount = 0.0
+        fees_rate = 0.0
+
+        if (
+            "VERSEMENT" in upper_label
+            or "SOUSCRIPTION" in upper_label
+            or "ADHESION" in upper_label
+            or "ADHÉSION" in upper_label
+            or ("TRANSFERT" in upper_label and "SORTANT" not in upper_label and raw_amount > 0)
+        ):
+            movement_type = "contribution"
+            include_in_irr = True
+            amount_gross = round(abs(raw_amount), 2)
+
+            fee_subs = [
+                abs(float(so.get("montantOperation") or 0.0))
+                for so in subs
+                if isinstance(so, dict)
+                and "FRAIS" in str(so.get("typeOperation") or so.get("typeMouvement") or "").upper()
+            ]
+            alloc_subs = [
+                float(so.get("montantOperation") or 0.0)
+                for so in subs
+                if isinstance(so, dict)
+                and "FRAIS" not in str(so.get("typeOperation") or so.get("typeMouvement") or "").upper()
+                and float(so.get("montantOperation") or 0.0) > 0
+            ]
+            fees_amount = round(sum(fee_subs), 2)
+            if alloc_subs:
+                amount_net = round(sum(alloc_subs), 2)
+            else:
+                amount_net = round(max(amount_gross - fees_amount, 0.0), 2)
+            if fees_amount == 0.0 and amount_gross > amount_net > 0:
+                fees_amount = round(amount_gross - amount_net, 2)
+            fees_rate = (fees_amount / amount_gross) if amount_gross > 0 else 0.0
+
+            if "INITIAL" in upper_label or "SOUSCRIPTION" in upper_label or "ADHESION" in upper_label or "ADHÉSION" in upper_label:
+                operation_subtype = "Souscription / Adhésion"
+            elif "PROGRAM" in upper_label:
+                operation_subtype = "Versement programmé"
+            elif "TRANSFERT" in upper_label:
+                operation_subtype = "Transfert entrant"
+            else:
+                operation_subtype = "Versement libre"
+
+        elif "RACHAT" in upper_label or ("TRANSFERT" in upper_label and ("SORTANT" in upper_label or raw_amount < 0)):
+            movement_type = "redemption"
+            include_in_irr = True
+            amount_gross = round(abs(raw_amount), 2)
+            amount_net = amount_gross
+            fees_amount = 0.0
+            fees_rate = 0.0
+            operation_subtype = "Transfert sortant" if "TRANSFERT" in upper_label else "Rachat"
+
+        elif "ARBITRAGE" in upper_label or "OST" in upper_label or "FUSION" in upper_label or "SPLIT" in upper_label:
+            movement_type = "arbitrage"
+            include_in_irr = False
+            amount_gross = round(abs(raw_amount), 2)
+            amount_net = amount_gross
+            fee_subs = [
+                abs(float(so.get("montantOperation") or 0.0))
+                for so in subs
+                if isinstance(so, dict)
+                and "FRAIS" in str(so.get("typeOperation") or so.get("typeMouvement") or "").upper()
+            ]
+            fees_amount = round(sum(fee_subs), 2)
+            fees_rate = (fees_amount / amount_gross) if amount_gross > 0 else 0.0
+            if "OST" in upper_label or "FUSION" in upper_label or "SPLIT" in upper_label:
+                operation_subtype = "Fusion / Absorption"
+            elif "PROGRESSIF" in upper_label or "PROG" in upper_label:
+                operation_subtype = "Arbitrage invest. progressif"
+            else:
+                operation_subtype = "Arbitrage libre"
+
+        elif (
+            "FRAIS" in upper_label
+            or "INTERET" in upper_label
+            or "INTÉRÊT" in upper_label
+            or "PRELEVEMENT" in upper_label
+            or "PRÉLÈVEMENT" in upper_label
+            or "COUPON" in upper_label
+            or "PARTICIPATION" in upper_label
+        ):
+            movement_type = "ignored_fee"
+            include_in_irr = False
+            val = round(raw_amount, 2)
+            amount_gross = val
+            amount_net = val
+            fees_amount = round(abs(val), 2) if "FRAIS" in upper_label else 0.0
+            fees_rate = 0.0
+            if "FRAIS" in upper_label and "GESTION" in upper_label and "UC" in upper_label:
+                operation_subtype = "Frais de gestion UC"
+            elif "FRAIS" in upper_label and "GESTION" in upper_label and "EURO" in upper_label:
+                operation_subtype = "Frais de gestion Fonds €"
+            elif "INTERET" in upper_label or "INTÉRÊT" in upper_label:
+                operation_subtype = "Intérêts bruts Fonds €"
+            elif "PRELEVEMENT" in upper_label or "PRÉLÈVEMENT" in upper_label:
+                operation_subtype = "Prélèvements sociaux"
+            elif "COUPON" in upper_label:
+                operation_subtype = "Détachement de coupon"
+            else:
+                operation_subtype = "Autre"
+
+        rows.append(
+            {
+                "date": mv_date,
+                "label": raw_label,
+                "amount_net": float(amount_net),
+                "amount_gross": float(amount_gross),
+                "fees_amount": float(fees_amount),
+                "fees_rate": float(fees_rate),
+                "movement_type": movement_type,
+                "operation_subtype": operation_subtype,
+                "include_in_irr": include_in_irr,
+            }
+        )
+
+    columns = [
+        "date",
+        "label",
+        "amount_net",
+        "amount_gross",
+        "fees_amount",
+        "fees_rate",
+        "movement_type",
+        "operation_subtype",
+        "include_in_irr",
+    ]
+    if rows:
+        movements = pd.DataFrame(rows).sort_values(["date", "label"]).reset_index(drop=True)
+    else:
+        movements = pd.DataFrame(columns=columns)
+
+    contrib_mask = movements["movement_type"] == "contribution"
+    redemp_mask = movements["movement_type"] == "redemption"
+
+    gross_payments_total = round(float(movements.loc[contrib_mask, "amount_gross"].sum()), 2) if not movements.empty else 0.0
+    net_contributions_total = round(float(movements.loc[contrib_mask, "amount_net"].sum()), 2) if not movements.empty else 0.0
+    gross_redemptions_total = round(float(movements.loc[redemp_mask, "amount_gross"].sum()), 2) if not movements.empty else 0.0
+
+    if gross_payments_total == 0.0 and indicateurs:
+        vi = float(indicateurs.get("versementInitial") or 0.0)
+        vc = float(indicateurs.get("cumulVersementComplementaire") or 0.0)
+        if vi + vc > 0:
+            gross_payments_total = round(vi + vc, 2)
+
+    gross_rebuilt_ratio = (
+        gross_payments_total / net_contributions_total
+        if net_contributions_total > 0 and gross_payments_total > 0
+        else 1.0
+    )
+
+    frais_entree_total = round(float(movements.loc[contrib_mask, "fees_amount"].sum()), 2) if not movements.empty else 0.0
+    frais_gestion_uc_total = (
+        round(float(movements.loc[movements["operation_subtype"] == "Frais de gestion UC", "amount_net"].abs().sum()), 2)
+        if not movements.empty
+        else 0.0
+    )
+    frais_gestion_euro_total = (
+        round(float(movements.loc[movements["operation_subtype"] == "Frais de gestion Fonds €", "amount_net"].abs().sum()), 2)
+        if not movements.empty
+        else 0.0
+    )
+    interets_fonds_euros_bruts = (
+        round(float(movements.loc[movements["operation_subtype"] == "Intérêts bruts Fonds €", "amount_net"].sum()), 2)
+        if not movements.empty
+        else 0.0
+    )
+    prelevements_sociaux_total = (
+        round(float(movements.loc[movements["operation_subtype"] == "Prélèvements sociaux", "amount_net"].abs().sum()), 2)
+        if not movements.empty
+        else 0.0
+    )
+    interets_fonds_euros_nets = round(
+        interets_fonds_euros_bruts - frais_gestion_euro_total - prelevements_sociaux_total,
+        2,
+    )
+
+    parsed = ParsedContract(
+        file_path=source_path,
+        contract_number=contract_number,
+        contract_label=contract_label,
+        subscriber_name=subscriber_name,
+        contract_type=contract_type,
+        opening_date=opening_date,
+        valuation_date=valuation_date,
+        valuation_amount=valuation_amount,
+        gross_payments_total=gross_payments_total,
+        gross_redemptions_total=gross_redemptions_total,
+        movements=movements,
+        net_contributions_total=net_contributions_total,
+        gross_rebuilt_ratio=gross_rebuilt_ratio,
+        assumption_note="",
+    )
+
+    extra_metrics = {
+        "frais_entree_total": frais_entree_total,
+        "frais_gestion_uc_total": frais_gestion_uc_total,
+        "frais_gestion_euro_total": frais_gestion_euro_total,
+        "interets_fonds_euros_bruts": interets_fonds_euros_bruts,
+        "prelevements_sociaux_total": prelevements_sociaux_total,
+        "interets_fonds_euros_nets": interets_fonds_euros_nets,
+        "taux_frais_versement": detail.get("tauxFraisVersement"),
+        "taux_frais_gestion_uc": detail.get("tauxFraisEncoursUniteCompte"),
+        "taux_frais_gestion_euro": detail.get("tauxFraisEncoursFondsEuro"),
+        "apicil_fetched_at": record.get("fetched_at"),
+    }
+    return parsed, extra_metrics
+
+
+def analyze_apicil_operations_file(json_path: Path) -> list[dict[str, object]]:
+    """Analyse tous les contrats présents dans `apicil_operations.json` au même format que les PDF Suravenir."""
+    payload = json.loads(json_path.read_text(encoding="utf-8"))
+    records = payload.get("contracts") if isinstance(payload, dict) else []
+    if not isinstance(records, list):
+        return []
+
+    analyses: list[dict[str, object]] = []
+    for rec in records:
+        if not isinstance(rec, dict):
+            continue
+        try:
+            contract, extra_metrics = parse_apicil_contract_record(rec, json_path)
+            tri_net = xirr(build_cashflows(contract, "amount_net"))
+            tri_gross = xirr(build_cashflows(contract, "amount_gross"))
+            arbitrages_count = (
+                int((contract.movements["movement_type"] == "arbitrage").sum())
+                if not contract.movements.empty
+                else 0
+            )
+            versements_count = (
+                int((contract.movements["movement_type"] == "contribution").sum())
+                if not contract.movements.empty
+                else 0
+            )
+            analyses.append(
+                {
+                    "file_name": f"{json_path.name}#{contract.contract_number}",
+                    "file_path": str(json_path),
+                    "contract_number": contract.contract_number,
+                    "contract_label": contract.contract_label,
+                    "subscriber_name": contract.subscriber_name,
+                    "contract_type": contract.contract_type,
+                    "opening_date": contract.opening_date,
+                    "valuation_date": contract.valuation_date,
+                    "valuation_amount": contract.valuation_amount,
+                    "gross_payments_total": contract.gross_payments_total,
+                    "net_payments_total": contract.net_contributions_total,
+                    "tri_net": tri_net,
+                    "tri_gross": tri_gross,
+                    "movements": contract.movements,
+                    "assumption_note": contract.assumption_note,
+                    "arbitrages_count": arbitrages_count,
+                    "versements_count": versements_count,
+                    "source": "apicil_api",
+                    **extra_metrics,
+                }
+            )
+        except Exception as exc:
+            analyses.append(
+                {
+                    "file_name": json_path.name,
+                    "file_path": str(json_path),
+                    "contract_number": str(rec.get("contratId") or ""),
+                    "source": "apicil_api",
+                    "error": str(exc),
+                }
+            )
+    return analyses
 
 
 def analyze_directory(pdf_dir: Path = DEFAULT_PDF_DIR) -> list[dict[str, object]]:
@@ -494,6 +859,20 @@ def analyze_directory(pdf_dir: Path = DEFAULT_PDF_DIR) -> list[dict[str, object]
                 {
                     "file_name": pdf_path.name,
                     "file_path": str(pdf_path),
+                    "error": str(exc),
+                }
+            )
+
+    apicil_path = pdf_dir / APICIL_OPERATIONS_FILENAME
+    if apicil_path.exists():
+        try:
+            analyses.extend(analyze_apicil_operations_file(apicil_path))
+        except Exception as exc:
+            analyses.append(
+                {
+                    "file_name": apicil_path.name,
+                    "file_path": str(apicil_path),
+                    "source": "apicil_api",
                     "error": str(exc),
                 }
             )

@@ -5,7 +5,12 @@ import unicodedata
 
 import pandas as pd
 
-from pdf_tri_analysis import DEFAULT_PDF_DIR, analyze_directory, compute_tri_at_valuation
+from pdf_tri_analysis import (
+    APICIL_OPERATIONS_FILENAME,
+    DEFAULT_PDF_DIR,
+    analyze_directory,
+    compute_tri_at_valuation,
+)
 
 
 def normalize_contract_number(value: object) -> str:
@@ -36,20 +41,23 @@ def normalize_person_name(value: object) -> str:
     return " ".join(tokens)
 
 
-PDF_PARSER_VERSION = "pdftotext_layout_v2"
+PDF_PARSER_VERSION = "pdftotext_layout_v4_apicil"
 
 
 def pdf_dir_signature(pdf_dir: str | Path = DEFAULT_PDF_DIR) -> tuple:
-    """Signature (version, nom, date de modification, taille) des PDF du repertoire, utilisee comme cle de cache
-    afin que l'analyse soit recalculee automatiquement des qu'un releve est ajoute ou remplace."""
+    """Signature (version, nom, date de modification, taille) des PDF et exports APICIL du repertoire,
+    utilisee comme cle de cache afin que l'analyse soit recalculee automatiquement apres ajout ou sync."""
     directory = Path(pdf_dir)
     if not directory.exists():
         return (PDF_PARSER_VERSION,)
+    entries = [(p.name, p.stat().st_mtime_ns, p.stat().st_size) for p in directory.glob("*.pdf")]
+    apicil_path = directory / APICIL_OPERATIONS_FILENAME
+    if apicil_path.exists():
+        st_ap = apicil_path.stat()
+        entries.append((apicil_path.name, st_ap.st_mtime_ns, st_ap.st_size))
     return (
         PDF_PARSER_VERSION,
-        tuple(
-            sorted((p.name, p.stat().st_mtime_ns, p.stat().st_size) for p in directory.glob("*.pdf"))
-        ),
+        tuple(sorted(entries)),
     )
 
 
