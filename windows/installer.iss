@@ -1,4 +1,4 @@
-#ifndef AppVersion
+﻿#ifndef AppVersion
   #define AppVersion "1.0.0"
 #endif
 #ifndef StageDir
@@ -59,20 +59,14 @@ var
 function LoadSavedDataDir(const AppDir: string): string;
 var
   MarkerFile: string;
-  Content: AnsiString;
-  Utf8Text: string;
+  Lines: TArrayOfString;
 begin
   Result := '';
   MarkerFile := AddBackslash(AppDir) + 'data_dir.txt';
   if FileExists(MarkerFile) then
   begin
-    if LoadStringFromFile(MarkerFile, Content) then
-    begin
-      Utf8Text := Trim(Utf8ToString(Content));
-      if (Length(Utf8Text) > 0) and (Ord(Utf8Text[1]) = $FEFF) then
-        Delete(Utf8Text, 1, 1);
-      Result := Trim(Utf8Text);
-    end;
+    if LoadStringsFromFile(MarkerFile, Lines) and (GetArrayLength(Lines) > 0) then
+      Result := Trim(Lines[0]);
   end;
 end;
 
@@ -160,12 +154,15 @@ procedure CurStepChanged(CurStep: TSetupStep);
 var
   ChosenDataDir: string;
   MarkerFile: string;
+  Lines: TArrayOfString;
 begin
   if CurStep = ssPostInstall then
   begin
     ChosenDataDir := GetDataDir('');
     ForceDirectories(ChosenDataDir);
     MarkerFile := AddBackslash(ExpandConstant('{app}')) + 'data_dir.txt';
-    SaveStringToUTF8File(MarkerFile, ChosenDataDir, False);
+    SetArrayLength(Lines, 1);
+    Lines[0] := ChosenDataDir;
+    SaveStringsToUTF8FileWithoutBOM(MarkerFile, Lines, False);
   end;
 end;

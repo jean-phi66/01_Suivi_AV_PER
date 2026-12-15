@@ -192,7 +192,7 @@ def convert_figure_to_png_bytes(
         }
 
     fig_export.update_layout(**layout_updates)
-    return fig_export.to_image(format="png", engine="kaleido", width=width_px, height=height_px, scale=scale)
+    return fig_export.to_image(format="png", width=width_px, height=height_px, scale=scale)
 
 
 def _add_slide_chrome(

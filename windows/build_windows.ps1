@@ -1,4 +1,4 @@
-param(
+﻿param(
     [string]$Version = "",
     [string]$ReleaseNotes = ""
 )
@@ -36,13 +36,21 @@ Write-Host "-> Installation de Python 3.12 via uv..."
 & uv python install 3.12 --install-dir $PythonDlDir
 if ($LASTEXITCODE -ne 0) { throw "uv python install a échoué." }
 
-$InstalledPythonDirs = Get-ChildItem -Path $PythonDlDir -Directory | Where-Object {
-    Test-Path (Join-Path $_.FullName "python.exe")
+$InstalledPythonDirs = @(Get-ChildItem -Path $PythonDlDir -Directory | Where-Object {
+    (-not $_.Attributes.HasFlag([System.IO.FileAttributes]::ReparsePoint)) -and
+    (Test-Path (Join-Path $_.FullName "python.exe"))
+})
+if ($InstalledPythonDirs.Count -eq 0) {
+    $InstalledPythonDirs = @(Get-ChildItem -Path $PythonDlDir -Directory | Where-Object {
+        Test-Path (Join-Path $_.FullName "python.exe")
+    })
 }
-if ($InstalledPythonDirs.Count -ne 1) {
-    throw "Attendu exactement 1 répertoire Python sous $PythonDlDir, trouvé $($InstalledPythonDirs.Count)."
+if ($InstalledPythonDirs.Count -eq 0) {
+    throw "Aucun répertoire Python valide trouvé sous $PythonDlDir."
 }
-Copy-Item -Path $InstalledPythonDirs[0].FullName -Destination $StagePython -Recurse -Force
+$SelectedPythonDir = $InstalledPythonDirs | Sort-Object Name -Descending | Select-Object -First 1
+Write-Host "-> Python sélectionné : $($SelectedPythonDir.FullName)"
+Copy-Item -Path $SelectedPythonDir.FullName -Destination $StagePython -Recurse -Force
 
 $PythonExe = Join-Path $StagePython "python.exe"
 if (-not (Test-Path $PythonExe)) { throw "python.exe introuvable dans $StagePython" }
@@ -50,7 +58,7 @@ if (-not (Test-Path $PythonExe)) { throw "python.exe introuvable dans $StagePyth
 # 2. Installer les dépendances directement dans le Python embarqué (sans .venv)
 Write-Host "-> Installation des dépendances Python..."
 $ReqFile = Join-Path $RepoRoot "requirements.txt"
-& uv pip install --python $PythonExe -r $ReqFile
+& uv pip install --system --break-system-packages --python $PythonExe -r $ReqFile
 if ($LASTEXITCODE -ne 0) { throw "uv pip install a échoué." }
 
 # 3. Nettoyer les fichiers de test volumineux dans le Python embarqué

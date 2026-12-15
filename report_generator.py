@@ -329,7 +329,7 @@ def convert_figure_to_image(fig, img_scale=1.5):
     from pptx_report_generator import _ensure_kaleido_space_safe
 
     _ensure_kaleido_space_safe()
-    return fig.to_image(format="png", engine="kaleido", scale=img_scale)
+    return fig.to_image(format="png", scale=img_scale)
 
 
 def generate_rapport_pdf(client_name, contrat_num, df_contrat_sel,
