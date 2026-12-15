@@ -5,12 +5,13 @@ import plotly.express as px
 import streamlit as st
 from streamlit import session_state as ss
 
+from config import TYPAGE_FONDS_FILE
 from typage_fonds_utils import load_typage_config, map_simplified_type
 
 st.title("📊 Fonds du portefeuille")
 
 BASE_DIR = Path(__file__).resolve().parents[1]
-MAPPING_PATH = BASE_DIR / "defaults" / "typage_fonds_portefeuille.json"
+MAPPING_PATH = TYPAGE_FONDS_FILE
 
 SIMPLIFIED_TYPE_COLORS = {
     "Fonds euros": "#F28E2B",

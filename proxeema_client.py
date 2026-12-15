@@ -1,0 +1,5235 @@
+import base64
+import csv
+import hashlib
+import hmac
+import html as html_lib
+import json
+import re
+import secrets
+import shutil
+import time
+import unicodedata
+import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import parse_qs, urljoin, urlparse
+
+import requests
+from cryptography.fernet import InvalidToken
+
+from config import (
+    BASE_EXPORTS_PATH,
+    REAL_DATA_ALLOCATIONS_PATH,
+    REAL_DATA_CONTRATS_PATH,
+    REAL_DATA_FONDS_PATH,
+)
+from gemini_secret import GEMINI_SECRET_DIR, ensure_secret_dir, get_fernet
+from pdf_tri_analysis import DEFAULT_PDF_DIR
+
+PROXEEMA_VAULT_PATH = GEMINI_SECRET_DIR / "proxeema_credentials.enc"
+SURAVENIR_VAULT_PATH = GEMINI_SECRET_DIR / "suravenir_credentials.enc"
+APICIL_VAULT_PATH = GEMINI_SECRET_DIR / "apicil_credentials.enc"
+APICIL_DEVICE_VAULT_PATH = GEMINI_SECRET_DIR / "apicil_device.enc"
+SURAVENIR_DETAILS_FILENAME = "suravenir_contract_details.json"
+SURAVENIR_DETAILS_PATH = Path(DEFAULT_PDF_DIR) / SURAVENIR_DETAILS_FILENAME
+APICIL_HUB_BASE = "https://hub-stellium.avepargne.fr"
+APICIL_FRONT_ORIGIN = "https://front-stellium.avepargne.fr"
+APICIL_CSRF_KEY = b"02a91d3c81"
+APICIL_OPERATIONS_FILENAME = "apicil_operations.json"
+
+CAS_AUTHORIZE_URL = "https://reseau.prodemial.fr/cas/oauth2.0/authorize"
+CAS_CLIENT_ID = "AVHk0axUd7.prod.box"
+PROXEEMA_REDIRECT_URI = "https://proxeema.finzzle-groupe.com/contrats-stellium"
+GRAPHQL_URL = "https://business-gateway-api.finzzle-groupe.com/graphql"
+
+ORIADYS_BASE_URL = "https://oriadys.suravenir.fr"
+ORIADYS_CLIENTS_CONTRATS_URL = f"{ORIADYS_BASE_URL}/clients-contrats"
+ORIADYS_GROUP_CONTRATS_URL = f"{ORIADYS_BASE_URL}/group/partenaire/clients-contrats"
+ORIADYS_EFORM_URL = f"{ORIADYS_BASE_URL}/formulaire-e-signature"
+ORIADYS_EFORM_PORTLET_ID = "com_arkea_suravenir_portal_common_e_form_EFormPortlet"
+
+QUANTALYS_BASE_URL = "https://optimiz-portfolio.quantalys.com"
+QUANTALYS_STELLIUM_URL = f"{QUANTALYS_BASE_URL}/Stellium"
+DEFAULT_TOP10_CSV_FILENAME = "Export_Top_10_test.csv"
+
+MUTATION_EXPORT_CONTRATS = """
+mutation GenerateContratsAgregationExport($filter: ContratConsultantFilterInput!) {
+  generateContratsAgregationExport(filter: $filter) {
+    fileName
+    sasUrl
+  }
+}
+"""
+
+MUTATION_EXPORT_SUPPORTS = """
+mutation GenerateSupportsAgregationExport($filter: SupportConsultantFilterInput!) {
+  generateSupportsAgregationExport(filter: $filter) {
+    fileName
+    sasUrl
+  }
+}
+"""
+
+QUERY_CONTRATS_CONSULTANT_SURAVENIR = """
+query contratsConsultantListe($filter: ContratConsultantFilterInput!, $take: Int, $skip: Int) {
+  contratsConsultant(filter: $filter, take: $take, skip: $skip) {
+    totalCount
+    items {
+      idContrat
+      numeroContrat
+      valorisation
+      dateValorisation
+      produit {
+        designation
+        enveloppe {
+          libelle
+        }
+        partenaire {
+          libelleLong
+        }
+      }
+      contratsInvestisseurs {
+        codeInvestisseur
+        idPersonnePartenaire
+        investisseur {
+          nom
+          prenom
+        }
+      }
+    }
+  }
+}
+"""
+
+QUERY_CONTRATS_INVESTISSEUR = """
+query contratsInvestisseurs($codeInvestisseur: String!) {
+  contratsInvestisseur(codeInvestisseur: $codeInvestisseur) {
+    idContrat
+    idPersonnePartenaire
+  }
+}
+"""
+
+
+def load_proxeema_credentials() -> dict:
+    if not PROXEEMA_VAULT_PATH.exists():
+        return {"username": "", "password": ""}
+    try:
+        token = PROXEEMA_VAULT_PATH.read_bytes()
+        data = json.loads(get_fernet().decrypt(token).decode("utf-8"))
+        return {
+            "username": str(data.get("username", "")).strip(),
+            "password": str(data.get("password", "")),
+        }
+    except (OSError, InvalidToken, ValueError, json.JSONDecodeError):
+        return {"username": "", "password": ""}
+
+
+def save_proxeema_credentials(username: str, password: str):
+    username = (username or "").strip()
+    password = password or ""
+    if not username or not password:
+        raise ValueError("Veuillez renseigner l'identifiant et le mot de passe.")
+    ensure_secret_dir()
+    payload = json.dumps({"username": username, "password": password}).encode("utf-8")
+    token = get_fernet().encrypt(payload)
+    PROXEEMA_VAULT_PATH.write_bytes(token)
+    try:
+        PROXEEMA_VAULT_PATH.chmod(0o600)
+    except OSError:
+        pass
+
+
+def delete_proxeema_credentials():
+    if PROXEEMA_VAULT_PATH.exists():
+        PROXEEMA_VAULT_PATH.unlink()
+
+
+def proxeema_credentials_exist() -> bool:
+    return PROXEEMA_VAULT_PATH.exists()
+
+
+def load_suravenir_credentials() -> dict:
+    if not SURAVENIR_VAULT_PATH.exists():
+        return {"username": "", "password": ""}
+    try:
+        token = SURAVENIR_VAULT_PATH.read_bytes()
+        data = json.loads(get_fernet().decrypt(token).decode("utf-8"))
+        return {
+            "username": str(data.get("username", "")).strip(),
+            "password": str(data.get("password", "")),
+        }
+    except (OSError, InvalidToken, ValueError, json.JSONDecodeError):
+        return {"username": "", "password": ""}
+
+
+def save_suravenir_credentials(username: str, password: str):
+    username = (username or "").strip()
+    password = password or ""
+    if not username or not password:
+        raise ValueError("Veuillez renseigner l'identifiant et le mot de passe Suravenir.")
+    ensure_secret_dir()
+    payload = json.dumps({"username": username, "password": password}).encode("utf-8")
+    token = get_fernet().encrypt(payload)
+    SURAVENIR_VAULT_PATH.write_bytes(token)
+    try:
+        SURAVENIR_VAULT_PATH.chmod(0o600)
+    except OSError:
+        pass
+
+
+def delete_suravenir_credentials():
+    if SURAVENIR_VAULT_PATH.exists():
+        SURAVENIR_VAULT_PATH.unlink()
+
+
+def suravenir_credentials_exist() -> bool:
+    return SURAVENIR_VAULT_PATH.exists()
+
+
+def _load_vault_credentials(vault_path: Path) -> dict:
+    """Déchiffre un couple identifiant/mot de passe depuis le coffre Fernet."""
+    if not vault_path.exists():
+        return {"username": "", "password": ""}
+    try:
+        token = vault_path.read_bytes()
+        data = json.loads(get_fernet().decrypt(token).decode("utf-8"))
+        return {
+            "username": str(data.get("username", "")).strip(),
+            "password": str(data.get("password", "")),
+        }
+    except (OSError, InvalidToken, ValueError, json.JSONDecodeError):
+        return {"username": "", "password": ""}
+
+
+def _save_vault_credentials(vault_path: Path, username: str, password: str, error_msg: str) -> None:
+    """Chiffre et enregistre un couple identifiant/mot de passe dans le coffre Fernet (chmod 0600)."""
+    clean_user = (username or "").strip()
+    raw_password = password or ""
+    if not clean_user or not raw_password:
+        raise ValueError(error_msg)
+    ensure_secret_dir()
+    payload = json.dumps({"username": clean_user, "password": raw_password}).encode("utf-8")
+    token = get_fernet().encrypt(payload)
+    vault_path.write_bytes(token)
+    try:
+        vault_path.chmod(0o600)
+    except OSError:
+        pass
+
+
+def load_apicil_credentials() -> dict:
+    """Charge les identifiants APICIL depuis `~/.01_suivi_av_per/apicil_credentials.enc`."""
+    return _load_vault_credentials(APICIL_VAULT_PATH)
+
+
+def save_apicil_credentials(username: str, password: str) -> None:
+    """Enregistre les identifiants APICIL dans le coffre local chiffré."""
+    _save_vault_credentials(
+        APICIL_VAULT_PATH,
+        username,
+        password,
+        "Veuillez renseigner l'identifiant et le mot de passe APICIL.",
+    )
+
+
+def delete_apicil_credentials() -> None:
+    """Supprime le coffre chiffré des identifiants APICIL."""
+    if APICIL_VAULT_PATH.exists():
+        APICIL_VAULT_PATH.unlink()
+
+
+def apicil_credentials_exist() -> bool:
+    """Indique si des identifiants APICIL sont mémorisés dans le coffre local."""
+    return APICIL_VAULT_PATH.exists()
+
+
+def _extract_access_token_from_url(url: str) -> str | None:
+    if not url:
+        return None
+    match = re.search(r"[#?&]access_token=([^&#\s]+)", url)
+    if match:
+        return match.group(1)
+    parsed = urlparse(url)
+    for part in (parsed.fragment, parsed.query):
+        qs = parse_qs(part)
+        if "access_token" in qs and qs["access_token"]:
+            return qs["access_token"][0]
+    return None
+
+
+def authenticate_proxeema(username: str, password: str, timeout: int = 25) -> str:
+    """
+    Authentifie l'utilisateur sur le serveur CAS Prodemial / Finzzle et retourne le Bearer access_token OAuth2.
+    """
+    username = (username or "").strip()
+    password = password or ""
+    if not username or not password:
+        raise ValueError("Identifiant et mot de passe requis.")
+
+    session = requests.Session()
+    session.headers.update(
+        {
+            "User-Agent": (
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            ),
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "fr-FR,fr;q=0.9,en-US;q=0.8,en;q=0.7",
+        }
+    )
+
+    auth_params = {
+        "response_type": "token",
+        "client_id": CAS_CLIENT_ID,
+        "redirect_uri": PROXEEMA_REDIRECT_URI,
+    }
+    resp = session.get(CAS_AUTHORIZE_URL, params=auth_params, allow_redirects=True, timeout=timeout)
+    resp.raise_for_status()
+
+    # Si déjà authentifié et redirigé avec un token
+    token = _extract_access_token_from_url(resp.url)
+    if token:
+        return token
+
+    html = resp.text
+    exec_match = re.search(r'<input[^>]*name=["\']execution["\'][^>]*value=["\']([^"\']+)["\']', html)
+    if not exec_match:
+        exec_match = re.search(r'value=["\']([^"\']+)["\'][^>]*name=["\']execution["\']', html)
+    if not exec_match:
+        raise RuntimeError("Impossible de récupérer le jeton d'exécution sur la page de connexion CAS.")
+
+    execution_token = exec_match.group(1)
+
+    action_match = re.search(r'<form[^>]*id=["\']fm1["\'][^>]*action=["\']([^"\']+)["\']', html)
+    post_url = urljoin(resp.url, action_match.group(1)) if action_match else resp.url
+
+    form_data = {
+        "username": username,
+        "password": password,
+        "execution": execution_token,
+        "_eventId": "submit",
+        "geolocation": "",
+    }
+
+    current_resp = session.post(post_url, data=form_data, allow_redirects=False, timeout=timeout)
+
+    # Suivre manuellement la chaîne de redirections CAS -> OAuth2 -> Proxeema#access_token=...
+    for _ in range(12):
+        location = current_resp.headers.get("Location")
+        if not location:
+            break
+        token = _extract_access_token_from_url(location)
+        if token:
+            return token
+        next_url = urljoin(current_resp.url, location)
+        token = _extract_access_token_from_url(next_url)
+        if token:
+            return token
+        current_resp = session.get(next_url, allow_redirects=False, timeout=timeout)
+
+    token = _extract_access_token_from_url(current_resp.url)
+    if token:
+        return token
+
+    # Vérifier si la page contient un message d'erreur CAS
+    body = current_resp.text or ""
+    if "Invalid credentials" in body or "identifiants" in body.lower() or 'id="fm1"' in body:
+        raise ValueError("Identifiant ou mot de passe incorrect (ou validation supplémentaire requise sur le portail).")
+
+    raise RuntimeError(
+        f"Authentification incomplète (statut HTTP {current_resp.status_code}). "
+        "Aucun access_token n'a été retourné par le serveur CAS."
+    )
+
+
+def _call_export_mutation(access_token: str, query: str, variables: dict, timeout: int = 60) -> tuple[str, str]:
+    headers = {
+        "Authorization": f"Bearer {access_token.strip()}",
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "Origin": "https://proxeema.finzzle-groupe.com",
+        "Referer": "https://proxeema.finzzle-groupe.com/contrats-stellium",
+    }
+    resp = requests.post(
+        GRAPHQL_URL,
+        json={"query": query, "variables": variables},
+        headers=headers,
+        timeout=timeout,
+    )
+    if resp.status_code == 401:
+        raise PermissionError("Jeton d'accès expiré ou non autorisé (HTTP 401).")
+    resp.raise_for_status()
+    payload = resp.json()
+
+    if payload.get("errors"):
+        err_msg = "; ".join(str(e.get("message", e)) for e in payload["errors"])
+        raise RuntimeError(f"Erreur GraphQL Proxeema : {err_msg}")
+
+    data = payload.get("data") or {}
+    export_obj = (
+        data.get("generateContratsAgregationExport")
+        or data.get("generateSupportsAgregationExport")
+        or {}
+    )
+    sas_url = export_obj.get("sasUrl")
+    file_name = export_obj.get("fileName")
+    if not sas_url:
+        raise RuntimeError("L'API Proxeema n'a pas retourné d'URL de téléchargement (sasUrl vide).")
+    return sas_url, file_name or ""
+
+
+def _archive_existing_csvs(target_dir: Path, old_dir: Path, keep_filename: str):
+    old_dir.mkdir(parents=True, exist_ok=True)
+    for csv_path in target_dir.glob("*.csv"):
+        if csv_path.name == keep_filename:
+            continue
+        dest = old_dir / csv_path.name
+        shutil.move(str(csv_path), str(dest))
+
+
+def fetch_and_save_proxeema_exports(access_token: str, archive_previous: bool = True) -> dict:
+    """
+    Génère et télécharge les 2 exports CSV Proxeema :
+    1) Contrats -> 00_Exports/1_Selection_Actifs/Export_Contrats_YYYY_MM_DD.csv
+    2) Supports (Situations détaillées) -> 00_Exports/2_Situations_Detaillées/Export_Supports_YYYY_MM_DD.csv
+    """
+    date_suffix = datetime.now().strftime("%Y_%m_%d")
+    contrats_dir = Path(REAL_DATA_CONTRATS_PATH)
+    supports_dir = Path(REAL_DATA_ALLOCATIONS_PATH)
+    old_dir = Path(BASE_EXPORTS_PATH) / "old"
+
+    contrats_dir.mkdir(parents=True, exist_ok=True)
+    supports_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Export Contrats
+    contrats_vars = {
+        "filter": {
+            "filter": "",
+            "enveloppes": [],
+            "partenaires": [],
+            "vp": [],
+            "supports": [],
+        }
+    }
+    contrats_sas_url, contrats_remote_name = _call_export_mutation(
+        access_token, MUTATION_EXPORT_CONTRATS, contrats_vars
+    )
+    contrats_resp = requests.get(contrats_sas_url, timeout=60)
+    contrats_resp.raise_for_status()
+
+    contrats_filename = f"Export_Contrats_{date_suffix}.csv"
+    contrats_path = contrats_dir / contrats_filename
+    if archive_previous:
+        _archive_existing_csvs(contrats_dir, old_dir, keep_filename=contrats_filename)
+    contrats_path.write_bytes(contrats_resp.content)
+
+    # 2. Export Supports (Situations détaillées)
+    supports_vars = {
+        "filter": {
+            "filter": "",
+            "societesGestion": [],
+            "classesActif": [],
+        }
+    }
+    supports_sas_url, supports_remote_name = _call_export_mutation(
+        access_token, MUTATION_EXPORT_SUPPORTS, supports_vars
+    )
+    supports_resp = requests.get(supports_sas_url, timeout=60)
+    supports_resp.raise_for_status()
+
+    supports_filename = f"Export_Supports_{date_suffix}.csv"
+    supports_path = supports_dir / supports_filename
+    if archive_previous:
+        _archive_existing_csvs(supports_dir, old_dir, keep_filename=supports_filename)
+    supports_path.write_bytes(supports_resp.content)
+
+    return {
+        "contrats_path": contrats_path,
+        "contrats_remote_name": contrats_remote_name,
+        "contrats_size": len(contrats_resp.content),
+        "supports_path": supports_path,
+        "supports_remote_name": supports_remote_name,
+        "supports_size": len(supports_resp.content),
+    }
+
+
+def fetch_suravenir_contracts_from_proxeema(access_token: str, timeout: int = 30) -> list[dict]:
+    """
+    Récupère la liste de tous les contrats Suravenir depuis l'API GraphQL Proxeema,
+    avec leur numéro de contrat (`numeroContrat`) et l'identifiant personne partenaire
+    Suravenir (`idPersonnePartenaire` / `externalPersonId`).
+    """
+    headers = {
+        "Authorization": f"Bearer {access_token.strip()}",
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "Origin": "https://proxeema.finzzle-groupe.com",
+        "Referer": "https://proxeema.finzzle-groupe.com/contrats-stellium",
+    }
+
+    all_items: list[dict] = []
+    skip = 0
+    page_size = 100
+
+    while True:
+        variables = {
+            "filter": {
+                "filter": "",
+                "enveloppes": [],
+                "partenaires": [],
+                "vp": [],
+                "supports": [],
+            },
+            "take": page_size,
+            "skip": skip,
+        }
+        resp = requests.post(
+            GRAPHQL_URL,
+            json={"query": QUERY_CONTRATS_CONSULTANT_SURAVENIR, "variables": variables},
+            headers=headers,
+            timeout=timeout,
+        )
+        if resp.status_code == 401:
+            raise PermissionError("Jeton d'accès Proxeema expiré ou non autorisé (HTTP 401).")
+        resp.raise_for_status()
+        payload = resp.json()
+        if payload.get("errors"):
+            err_msg = "; ".join(str(e.get("message", e)) for e in payload["errors"])
+            raise RuntimeError(f"Erreur GraphQL Proxeema (liste contrats) : {err_msg}")
+
+        container = (payload.get("data") or {}).get("contratsConsultant") or {}
+        items = container.get("items") or []
+        total_count = int(container.get("totalCount") or 0)
+        all_items.extend(items)
+        skip += len(items)
+        if not items or skip >= total_count:
+            break
+
+    suravenir_items = [
+        it
+        for it in all_items
+        if "SURAVENIR"
+        in str(((it.get("produit") or {}).get("partenaire") or {}).get("libelleLong", "")).upper()
+    ]
+
+    # Si certains contrats n'ont pas idPersonnePartenaire directement renseigné, le récupérer via contratsInvestisseur
+    missing_investor_codes = sorted(
+        {
+            inv.get("codeInvestisseur")
+            for it in suravenir_items
+            for inv in (it.get("contratsInvestisseurs") or [])
+            if inv.get("codeInvestisseur") and not inv.get("idPersonnePartenaire")
+        }
+    )
+
+    fallback_person_map: dict[tuple[str, str], str] = {}
+    if missing_investor_codes:
+        def _fetch_inv(code_inv: str):
+            r_inv = requests.post(
+                GRAPHQL_URL,
+                json={"query": QUERY_CONTRATS_INVESTISSEUR, "variables": {"codeInvestisseur": code_inv}},
+                headers=headers,
+                timeout=timeout,
+            )
+            r_inv.raise_for_status()
+            rows = ((r_inv.json().get("data") or {}).get("contratsInvestisseur")) or []
+            return code_inv, rows
+
+        with ThreadPoolExecutor(max_workers=6) as executor:
+            for code_inv, rows in executor.map(_fetch_inv, missing_investor_codes):
+                for row in rows:
+                    if row.get("idContrat") and row.get("idPersonnePartenaire"):
+                        fallback_person_map[(row["idContrat"], code_inv)] = str(row["idPersonnePartenaire"])
+
+    contracts: list[dict] = []
+    for it in suravenir_items:
+        id_contrat = str(it.get("idContrat") or "").strip()
+        numero_contrat = str(it.get("numeroContrat") or "").strip()
+        if not numero_contrat:
+            continue
+
+        invs = it.get("contratsInvestisseurs") or []
+        external_person_id = ""
+        titulaire_parts: list[str] = []
+        for inv in invs:
+            code_inv = str(inv.get("codeInvestisseur") or "").strip()
+            pers_id = str(inv.get("idPersonnePartenaire") or "").strip()
+            if not pers_id and id_contrat and code_inv:
+                pers_id = fallback_person_map.get((id_contrat, code_inv), "")
+            if pers_id and not external_person_id:
+                external_person_id = pers_id
+
+            inv_info = inv.get("investisseur") or {}
+            prenom = str(inv_info.get("prenom") or "").strip()
+            nom = str(inv_info.get("nom") or "").strip()
+            full_name = f"{prenom} {nom}".strip()
+            if full_name:
+                titulaire_parts.append(full_name)
+
+        produit_obj = it.get("produit") or {}
+        enveloppe_obj = produit_obj.get("enveloppe") or {}
+        contracts.append(
+            {
+                "id_contrat": id_contrat,
+                "numero_contrat": numero_contrat,
+                "external_person_id": external_person_id,
+                "titulaire": ", ".join(titulaire_parts),
+                "produit": str(produit_obj.get("designation") or "").strip(),
+                "enveloppe": str(enveloppe_obj.get("libelle") or "").strip(),
+                "valorisation": it.get("valorisation"),
+                "date_valorisation": it.get("dateValorisation"),
+            }
+        )
+
+    return contracts
+
+
+def _extract_xml_or_input_value(tag_name: str, text: str) -> str:
+    m = re.search(rf"<{tag_name}>(.*?)</{tag_name}>", text, re.S)
+    if m:
+        return html_lib.unescape(m.group(1).strip())
+    m2 = re.search(rf'name=["\']{tag_name}["\'][^>]*value=["\']([^"\']*)["\']', text)
+    return html_lib.unescape(m2.group(1)) if m2 else ""
+
+
+def _oriadys_liferay_login(username: str, password: str, timeout: int = 30) -> tuple[requests.Session, str, str, str]:
+    """
+    Authentifie l'utilisateur sur le portail Liferay Oriadys Suravenir et retourne
+    `(sess, cc_html, plid, group_id)`.
+    """
+    username = (username or "").strip()
+    password = password or ""
+    if not username or not password:
+        raise ValueError("Identifiant et mot de passe Oriadys Suravenir requis.")
+
+    sess = requests.Session()
+    sess.headers.update(
+        {
+            "User-Agent": (
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            ),
+            "Accept-Language": "fr-FR,fr;q=0.9,en-US;q=0.8,en;q=0.7",
+        }
+    )
+
+    r_get = sess.get(ORIADYS_CLIENTS_CONTRATS_URL, allow_redirects=True, timeout=timeout)
+    r_get.raise_for_status()
+    page_html = r_get.text
+
+    form_match = re.search(
+        r'<form[^>]*id=["\']_com_liferay_login_web_portlet_LoginPortlet_loginForm["\'][^>]*>(.*?)</form>',
+        page_html,
+        re.S,
+    )
+    if form_match:
+        action_match = re.search(
+            r'<form[^>]*action=["\']([^"\']+)["\'][^>]*id=["\']_com_liferay_login_web_portlet_LoginPortlet_loginForm["\']',
+            page_html,
+        ) or re.search(
+            r'<form[^>]*id=["\']_com_liferay_login_web_portlet_LoginPortlet_loginForm["\'][^>]*action=["\']([^"\']+)["\']',
+            page_html,
+        )
+        if not action_match:
+            raise RuntimeError("Impossible de trouver l'URL d'action du formulaire de connexion Oriadys.")
+        action_url = html_lib.unescape(action_match.group(1))
+
+        form_data: dict[str, str] = {}
+        for inp in re.findall(r'<input[^>]*type=["\']hidden["\'][^>]*>', form_match.group(1)):
+            nm = re.search(r'name=["\']([^"\']+)["\']', inp)
+            vl = re.search(r'value=["\']([^"\']*)["\']', inp)
+            if nm:
+                form_data[nm.group(1)] = html_lib.unescape(vl.group(1)) if vl else ""
+
+        ns = "_com_liferay_login_web_portlet_LoginPortlet_"
+        form_data[f"{ns}login"] = username
+        form_data[f"{ns}password"] = password
+
+        r_login = sess.post(action_url, data=form_data, allow_redirects=True, timeout=timeout)
+        r_login.raise_for_status()
+
+    r_cc = sess.get(ORIADYS_GROUP_CONTRATS_URL, allow_redirects=True, timeout=timeout)
+    r_cc.raise_for_status()
+    cc_html = r_cc.text
+
+    if "_com_liferay_login_web_portlet_LoginPortlet_loginForm" in cc_html:
+        raise ValueError("Identifiant ou mot de passe Oriadys Suravenir incorrect.")
+
+    plid_m = (
+        re.search(r'getPlid:\s*function\(\)\s*\{\s*return\s*["\'](\d+)["\']\s*\}', cc_html)
+        or re.search(r'getPlid:\s*\(\)\s*=>\s*["\'](\d+)["\']', cc_html)
+    )
+    group_m = (
+        re.search(r'getScopeGroupId:\s*function\(\)\s*\{\s*return\s*["\'](\d+)["\']\s*\}', cc_html)
+        or re.search(r'getScopeGroupId:\s*\(\)\s*=>\s*["\'](\d+)["\']', cc_html)
+    )
+    plid = plid_m.group(1) if plid_m else "457"
+    group_id = group_m.group(1) if group_m else "64198"
+    return sess, cc_html, plid, group_id
+
+
+def _oriadys_extract_portlet_params(cc_html: str, portlet_prefix: str) -> dict:
+    """Extrait le JSON `data-liferay-params` d'un portlet Oriadys."""
+    m_params = re.search(
+        rf'id=["\']{re.escape(portlet_prefix)}[^"\']*["\']\s+data-liferay-params=([\'"])([^\'"]+)\1',
+        cc_html,
+    )
+    if m_params:
+        return json.loads(urllib.parse.unquote(m_params.group(2)))
+    return {}
+
+
+def _oriadys_oauth2_pkce_token(
+    sess: requests.Session,
+    portal_url: str,
+    client_id: str,
+    timeout: int = 30,
+) -> str:
+    """Effectue l'échange OAuth2 PKCE sur Oriadys pour un `client_id` donné et retourne l'`access_token`."""
+    redirect_uri = portal_url
+    alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~"
+    code_verifier = "".join(secrets.choice(alphabet) for _ in range(43))
+    digest = hashlib.sha256(code_verifier.encode("ascii")).digest()
+    code_challenge = base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
+
+    auth_url = (
+        f"{portal_url}/o/oauth2/authorize/?client_id={client_id}"
+        f"&response_type=code&code_challenge={code_challenge}"
+        f"&code_challenge_method=S256&redirect_uri={redirect_uri}"
+    )
+    r_auth = sess.get(auth_url, headers={"Accept": "*/*"}, allow_redirects=True, timeout=timeout)
+    r_auth.raise_for_status()
+
+    code = None
+    if "?code=" in r_auth.url or "&code=" in r_auth.url:
+        code = parse_qs(urlparse(r_auth.url).query).get("code", [None])[0]
+    else:
+        decision_data = {
+            "scope": _extract_xml_or_input_value("proposedScope", r_auth.text),
+            "response_type": _extract_xml_or_input_value("responseType", r_auth.text) or "code",
+            "session_authenticity_token": _extract_xml_or_input_value("authenticityToken", r_auth.text),
+            "redirect_uri": _extract_xml_or_input_value("redirectUri", r_auth.text) or redirect_uri,
+            "code_challenge": _extract_xml_or_input_value("clientCodeChallenge", r_auth.text) or code_challenge,
+            "client_id": _extract_xml_or_input_value("clientId", r_auth.text) or client_id,
+            "oauthDecision": "allow",
+        }
+        r_dec = sess.post(
+            f"{portal_url}/o/oauth2/authorize/decision",
+            data=decision_data,
+            headers={"Accept": "*/*", "Content-Type": "application/x-www-form-urlencoded"},
+            allow_redirects=False,
+            timeout=timeout,
+        )
+        loc = r_dec.headers.get("Location", "")
+        if "code=" in loc:
+            code = parse_qs(urlparse(loc).query).get("code", [None])[0]
+
+    if not code:
+        raise RuntimeError("Impossible d'obtenir le code d'autorisation OAuth2 sur Oriadys Suravenir.")
+
+    r_tok = sess.post(
+        f"{portal_url}/o/oauth2/token",
+        data={
+            "grant_type": "authorization_code",
+            "client_id": client_id,
+            "code": code,
+            "redirect_uri": redirect_uri,
+            "code_verifier": code_verifier,
+        },
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        timeout=timeout,
+    )
+    r_tok.raise_for_status()
+    tok_json = r_tok.json()
+    access_token = tok_json.get("access_token")
+    if not access_token:
+        raise RuntimeError("Le serveur OAuth2 Oriadys n'a pas retourné d'access_token.")
+    return access_token
+
+
+def authenticate_oriadys_suravenir(username: str, password: str, timeout: int = 30) -> dict:
+    """
+    Authentifie l'utilisateur sur le portail Oriadys Suravenir (Liferay + OAuth2 PKCE)
+    et retourne le contexte contenant la session et le Bearer access_token pour l'API Arkea/Suravenir.
+    """
+    sess, cc_html, plid, group_id = _oriadys_liferay_login(username, password, timeout=timeout)
+    liferay_params = _oriadys_extract_portlet_params(
+        cc_html,
+        "com_arkea_suravenir_portal_common_life_consultation_LifeConsultationPortlet",
+    )
+    client_id = liferay_params.get("clientId", "id-d0911cf6-926a-b386-9e52-995c71d5aa61")
+    portal_url = liferay_params.get("portalUrl", ORIADYS_BASE_URL).rstrip("/")
+    partner_code = liferay_params.get("partnerCode", "00344")
+    access_token = _oriadys_oauth2_pkce_token(sess, portal_url, client_id, timeout=timeout)
+
+    return {
+        "session": sess,
+        "access_token": access_token,
+        "portal_url": portal_url,
+        "partner_code": partner_code,
+        "group_id": group_id,
+        "plid": plid,
+        "username": (username or "").strip(),
+        "password": password,
+    }
+
+
+_ORIADYS_PAYMENT_CTX_CACHE: dict[tuple[str, str], tuple[float, dict]] = {}
+_ORIADYS_PAYMENT_CACHE_TTL_SECONDS = 420.0
+
+
+def authenticate_oriadys_payment(
+    username: str,
+    password: str,
+    timeout: int = 30,
+    force_refresh: bool = False,
+) -> dict:
+    """
+    Authentifie l'utilisateur sur Oriadys Suravenir avec le client OAuth2 du portlet
+    de versement (`PaymentPortlet`) pour préparer/contrôler/sauvegarder un versement exceptionnel.
+    Réutilise la session en cache pendant 420 secondes afin d'éviter les connexions Liferay répétées.
+    """
+    clean_user = (username or "").strip()
+    pw_hash = hashlib.sha256((password or "").encode("utf-8")).hexdigest()
+    cache_key = (clean_user, pw_hash)
+    now_ts = time.monotonic()
+
+    if not force_refresh and cache_key in _ORIADYS_PAYMENT_CTX_CACHE:
+        cached_at, cached_ctx = _ORIADYS_PAYMENT_CTX_CACHE[cache_key]
+        if (now_ts - cached_at) < _ORIADYS_PAYMENT_CACHE_TTL_SECONDS:
+            return cached_ctx
+    elif force_refresh:
+        _ORIADYS_PAYMENT_CTX_CACHE.pop(cache_key, None)
+
+    sess, cc_html, plid, group_id = _oriadys_liferay_login(clean_user, password, timeout=timeout)
+    liferay_params = _oriadys_extract_portlet_params(
+        cc_html,
+        "com_arkea_suravenir_portal_common_payment_PaymentPortlet",
+    )
+    client_id = liferay_params.get("clientId", "id-aa2c80fd-f7cc-938d-ce69-fb91a13cdc41")
+    portal_url = liferay_params.get("portalUrl", ORIADYS_BASE_URL).rstrip("/")
+    partner_code = liferay_params.get("partnerCode", "00344")
+    application_id = liferay_params.get("applicationId", "PV")
+    callback_url = liferay_params.get("callbackURL", f"{portal_url}/web/partenaire/callback")
+    access_token = _oriadys_oauth2_pkce_token(sess, portal_url, client_id, timeout=timeout)
+
+    ctx = {
+        "session": sess,
+        "access_token": access_token,
+        "portal_url": portal_url,
+        "partner_code": partner_code,
+        "application_id": application_id,
+        "callback_url": callback_url,
+        "group_id": group_id,
+        "plid": plid,
+        "username": clean_user,
+        "password": password,
+        "_cache_key": cache_key,
+    }
+    _ORIADYS_PAYMENT_CTX_CACHE[cache_key] = (time.monotonic(), ctx)
+    return ctx
+
+
+def download_suravenir_contract_pdf(
+    oriadys_ctx: dict,
+    contract_reference: str,
+    external_person_id: str,
+    complete_situation: bool = True,
+    timeout: int = 60,
+) -> bytes:
+    """
+    Télécharge l'édition de situation PDF d'un contrat Suravenir depuis l'API REST Oriadys.
+    """
+    portal_url = oriadys_ctx["portal_url"]
+    pdf_url = f"{portal_url}/o/arkea-rest-endpoint-contract-life/v1.0/contract-situation"
+    headers = {
+        "Authorization": f"Bearer {oriadys_ctx['access_token']}",
+        "Accept": "application/octet-stream",
+        "Content-Type": "application/json",
+        "GROUP_ID": str(oriadys_ctx["group_id"]),
+        "PAGE_LAYOUT_ID": str(oriadys_ctx["plid"]),
+    }
+    params = {
+        "contractReference": contract_reference.strip(),
+        "externalPersonId": external_person_id.strip(),
+        "completeSituation": "true" if complete_situation else "false",
+        "partnerCode": str(oriadys_ctx["partner_code"]),
+    }
+    sess: requests.Session = oriadys_ctx["session"]
+    resp = sess.get(pdf_url, headers=headers, params=params, timeout=timeout)
+
+    # Si le token OAuth2 (durée 600s) a expiré en cours de lot, on se ré-authentifie une fois
+    if resp.status_code == 401 and oriadys_ctx.get("username") and oriadys_ctx.get("password"):
+        refreshed = authenticate_oriadys_suravenir(
+            oriadys_ctx["username"], oriadys_ctx["password"], timeout=timeout
+        )
+        oriadys_ctx.update(refreshed)
+        headers["Authorization"] = f"Bearer {oriadys_ctx['access_token']}"
+        resp = oriadys_ctx["session"].get(pdf_url, headers=headers, params=params, timeout=timeout)
+
+    resp.raise_for_status()
+    content = resp.content
+    if not content.startswith(b"%PDF"):
+        raise RuntimeError(
+            f"La réponse pour le contrat {contract_reference} n'est pas un fichier PDF valide "
+            f"({len(content)} octets reçus)."
+        )
+    return content
+
+
+def _normalize_suravenir_contract_key(contract_reference: str) -> str:
+    """Normalise un numéro de contrat Suravenir en retirant son préfixe produit éventuel (ex: '9E 270766652' -> '270766652')."""
+    s = str(contract_reference or "").strip()
+    return re.sub(r"^[A-Z0-9]{1,4}\s+(?=\d{6,}$)", "", s)
+
+
+def fetch_suravenir_contract_details(
+    oriadys_ctx: dict,
+    contract_reference: str,
+    timeout: int = 30,
+) -> dict:
+    """
+    Récupère les caractéristiques financières d'un contrat Suravenir depuis l'API REST Oriadys
+    (`/o/arkea-rest-endpoint-contract-life/v1.0/contract-details/{contractReference}`),
+    notamment les intérêts nets des fonds euros (`netInterestAmount`) et les frais de gestion UC (`ucManagementFee`).
+    """
+    portal_url = oriadys_ctx["portal_url"]
+    ref_clean = contract_reference.strip()
+    ref_encoded = urllib.parse.quote(ref_clean, safe="")
+    details_url = f"{portal_url}/o/arkea-rest-endpoint-contract-life/v1.0/contract-details/{ref_encoded}"
+    headers = {
+        "Authorization": f"Bearer {oriadys_ctx['access_token']}",
+        "Accept": "application/json",
+        "GROUP_ID": str(oriadys_ctx["group_id"]),
+        "PAGE_LAYOUT_ID": str(oriadys_ctx["plid"]),
+    }
+    params = {"partnerCode": str(oriadys_ctx["partner_code"])}
+    sess: requests.Session = oriadys_ctx["session"]
+    resp = sess.get(details_url, headers=headers, params=params, timeout=timeout)
+
+    if resp.status_code == 401 and oriadys_ctx.get("username") and oriadys_ctx.get("password"):
+        refreshed = authenticate_oriadys_suravenir(
+            oriadys_ctx["username"], oriadys_ctx["password"], timeout=timeout
+        )
+        oriadys_ctx.update(refreshed)
+        headers["Authorization"] = f"Bearer {oriadys_ctx['access_token']}"
+        resp = oriadys_ctx["session"].get(details_url, headers=headers, params=params, timeout=timeout)
+
+    resp.raise_for_status()
+    data = resp.json()
+
+    net_interest = float(data.get("netInterestAmount") or 0.0)
+    uc_fee = float(data.get("ucManagementFee") or 0.0)
+    euro_supports = []
+    for sup in data.get("contractSupports") or []:
+        if str(sup.get("supportTypeCode") or "").strip().upper() == "F":
+            pend = float(sup.get("pendingInterests") or 0.0)
+            mgmt = float(sup.get("managementFee") or 0.0)
+            euro_supports.append(
+                {
+                    "isin_code": str(sup.get("isinCode") or "").strip(),
+                    "support_label": str(sup.get("supportLabel") or "").strip(),
+                    "estimate_balance": round(float(sup.get("estimateBalance") or 0.0), 2),
+                    "pending_interests": round(pend, 2),
+                    "management_fee": round(mgmt, 2),
+                    "net_interests": round(pend - mgmt, 2),
+                }
+            )
+
+    return {
+        "numero_contrat": ref_clean,
+        "numero_contrat_norm": _normalize_suravenir_contract_key(ref_clean),
+        "net_interest_amount": round(net_interest, 2),
+        "uc_management_fee": round(uc_fee, 2),
+        "net_adjustment": round(net_interest - uc_fee, 2),
+        "estimated_balance": round(float(data.get("estimatedBalance") or 0.0), 2),
+        "contract_performance_pct": data.get("contractPerformance"),
+        "contract_performance_amount": data.get("contractPerformanceAmount"),
+        "euro_supports": euro_supports,
+        "fetched_at": datetime.now().isoformat(timespec="seconds"),
+    }
+
+
+def _save_suravenir_details_store(
+    details_by_key: dict[str, dict],
+    details_path: Path = SURAVENIR_DETAILS_PATH,
+) -> Path:
+    """Enregistre ou fusionne les caractéristiques Suravenir dans un fichier JSON local."""
+    details_path.parent.mkdir(parents=True, exist_ok=True)
+    existing_contracts: dict[str, dict] = {}
+    if details_path.exists():
+        try:
+            payload = json.loads(details_path.read_text(encoding="utf-8"))
+            if isinstance(payload, dict) and isinstance(payload.get("contracts"), dict):
+                existing_contracts = payload["contracts"]
+        except (OSError, ValueError, json.JSONDecodeError):
+            existing_contracts = {}
+
+    existing_contracts.update(details_by_key)
+    out_payload = {
+        "updated_at": datetime.now().isoformat(timespec="seconds"),
+        "contracts": existing_contracts,
+    }
+    details_path.write_text(
+        json.dumps(out_payload, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    return details_path
+
+
+def _archive_contract_existing_pdfs(pdf_dir: Path, old_pdf_dir: Path, file_stem: str):
+    """
+    Déplace vers 00_Exports/old/04_Opérations/ tout ancien PDF correspondant au même contrat
+    (ex: `9E_269197960.pdf`, `9E_269197960 (1).pdf`, `9E_269197960 (2).pdf`).
+    """
+    old_pdf_dir.mkdir(parents=True, exist_ok=True)
+    pattern = re.compile(rf"^{re.escape(file_stem)}(\s+\(\d+\))?\.pdf$", re.IGNORECASE)
+    for existing in pdf_dir.glob("*.pdf"):
+        if pattern.match(existing.name):
+            dest = old_pdf_dir / existing.name
+            shutil.move(str(existing), str(dest))
+
+
+def fetch_and_save_suravenir_pdfs(
+    proxeema_token: str,
+    suravenir_username: str,
+    suravenir_password: str,
+    complete_situation: bool = True,
+    archive_previous: bool = True,
+    selected_contract_numbers: list[str] | None = None,
+    progress_callback=None,
+    fetch_details: bool = True,
+) -> dict:
+    """
+    Récupère la liste des contrats Suravenir via Proxeema, s'authentifie sur Oriadys Suravenir,
+    et télécharge l'édition de situation PDF de chaque contrat dans `00_Exports/04_Opérations/`,
+    ainsi que les caractéristiques financières (`netInterestAmount`, `ucManagementFee`) dans `suravenir_contract_details.json`.
+    """
+    contracts = fetch_suravenir_contracts_from_proxeema(proxeema_token)
+    if selected_contract_numbers is not None:
+        selected_set = {c.strip() for c in selected_contract_numbers}
+        contracts = [c for c in contracts if c["numero_contrat"] in selected_set]
+
+    if not contracts:
+        return {
+            "total": 0,
+            "downloaded": [],
+            "errors": [],
+            "pdf_dir": Path(DEFAULT_PDF_DIR),
+            "details_count": 0,
+            "details_path": SURAVENIR_DETAILS_PATH,
+            "details_errors": [],
+        }
+
+    oriadys_ctx = authenticate_oriadys_suravenir(suravenir_username, suravenir_password)
+
+    pdf_dir = Path(DEFAULT_PDF_DIR)
+    old_pdf_dir = Path(BASE_EXPORTS_PATH) / "old" / "04_Opérations"
+    pdf_dir.mkdir(parents=True, exist_ok=True)
+
+    downloaded: list[dict] = []
+    errors: list[dict] = []
+    details_by_key: dict[str, dict] = {}
+    details_errors: list[dict] = []
+    total = len(contracts)
+
+    for idx, contract in enumerate(contracts, start=1):
+        num = contract["numero_contrat"]
+        ext_id = contract["external_person_id"]
+        titulaire = contract.get("titulaire") or ""
+        if progress_callback:
+            progress_callback(idx, total, num, titulaire)
+
+        detail_data: dict | None = None
+        if fetch_details:
+            try:
+                detail_data = fetch_suravenir_contract_details(oriadys_ctx, contract_reference=num)
+                detail_data["titulaire"] = titulaire
+                detail_data["produit"] = contract.get("produit", "")
+                norm_key = detail_data["numero_contrat_norm"] or num.strip()
+                details_by_key[norm_key] = detail_data
+            except Exception as exc:
+                details_errors.append(
+                    {
+                        "numero_contrat": num,
+                        "titulaire": titulaire,
+                        "error": str(exc),
+                    }
+                )
+
+        if not ext_id:
+            errors.append(
+                {
+                    "numero_contrat": num,
+                    "titulaire": titulaire,
+                    "error": "Identifiant personne partenaire (idPersonnePartenaire) introuvable sur Proxeema.",
+                }
+            )
+            continue
+
+        try:
+            pdf_bytes = download_suravenir_contract_pdf(
+                oriadys_ctx,
+                contract_reference=num,
+                external_person_id=ext_id,
+                complete_situation=complete_situation,
+            )
+            file_stem = re.sub(r"\s+", "_", num.strip())
+            file_name = f"{file_stem}.pdf"
+            file_path = pdf_dir / file_name
+
+            if archive_previous:
+                _archive_contract_existing_pdfs(pdf_dir, old_pdf_dir, file_stem)
+
+            file_path.write_bytes(pdf_bytes)
+            downloaded.append(
+                {
+                    "numero_contrat": num,
+                    "titulaire": titulaire,
+                    "produit": contract.get("produit", ""),
+                    "file_name": file_name,
+                    "file_path": file_path,
+                    "size_bytes": len(pdf_bytes),
+                    "net_interest_amount": detail_data.get("net_interest_amount") if detail_data else None,
+                    "uc_management_fee": detail_data.get("uc_management_fee") if detail_data else None,
+                }
+            )
+        except Exception as exc:
+            errors.append(
+                {
+                    "numero_contrat": num,
+                    "titulaire": titulaire,
+                    "error": str(exc),
+                }
+            )
+
+    details_path = SURAVENIR_DETAILS_PATH
+    if details_by_key:
+        details_path = _save_suravenir_details_store(details_by_key, details_path=SURAVENIR_DETAILS_PATH)
+
+    return {
+        "total": total,
+        "downloaded": downloaded,
+        "errors": errors,
+        "pdf_dir": pdf_dir,
+        "details_count": len(details_by_key),
+        "details_path": details_path,
+        "details_errors": details_errors,
+    }
+
+
+def fetch_and_save_suravenir_details(
+    proxeema_token: str,
+    suravenir_username: str,
+    suravenir_password: str,
+    selected_contract_numbers: list[str] | None = None,
+    progress_callback=None,
+) -> dict:
+    """
+    Récupère rapidement les caractéristiques financières (intérêts nets fonds euros et frais UC courus)
+    de tous les contrats Suravenir via Oriadys et les enregistre dans `suravenir_contract_details.json`.
+    """
+    contracts = fetch_suravenir_contracts_from_proxeema(proxeema_token)
+    if selected_contract_numbers is not None:
+        selected_set = {c.strip() for c in selected_contract_numbers}
+        contracts = [c for c in contracts if c["numero_contrat"] in selected_set]
+
+    if not contracts:
+        return {
+            "total": 0,
+            "details": [],
+            "errors": [],
+            "details_path": SURAVENIR_DETAILS_PATH,
+        }
+
+    oriadys_ctx = authenticate_oriadys_suravenir(suravenir_username, suravenir_password)
+
+    details_by_key: dict[str, dict] = {}
+    details_list: list[dict] = []
+    errors: list[dict] = []
+    total = len(contracts)
+
+    for idx, contract in enumerate(contracts, start=1):
+        num = contract["numero_contrat"]
+        titulaire = contract.get("titulaire") or ""
+        if progress_callback:
+            progress_callback(idx, total, num, titulaire)
+
+        try:
+            detail_data = fetch_suravenir_contract_details(oriadys_ctx, contract_reference=num)
+            detail_data["titulaire"] = titulaire
+            detail_data["produit"] = contract.get("produit", "")
+            norm_key = detail_data["numero_contrat_norm"] or num.strip()
+            details_by_key[norm_key] = detail_data
+            details_list.append(detail_data)
+        except Exception as exc:
+            errors.append(
+                {
+                    "numero_contrat": num,
+                    "titulaire": titulaire,
+                    "error": str(exc),
+                }
+            )
+
+    details_path = SURAVENIR_DETAILS_PATH
+    if details_by_key:
+        details_path = _save_suravenir_details_store(details_by_key, details_path=SURAVENIR_DETAILS_PATH)
+
+    return {
+        "total": total,
+        "details": details_list,
+        "errors": errors,
+        "details_path": details_path,
+    }
+
+
+def authenticate_quantalys(username: str, password: str, timeout: int = 30) -> requests.Session:
+    """
+    Authentifie l'utilisateur sur Quantalys Optimiz-Portfolio (https://optimiz-portfolio.quantalys.com/Stellium)
+    via le portail CAS Prodemial / Finzzle Groupe (mêmes identifiants que Proxeema)
+    et retourne une session `requests.Session` authentifiée.
+    """
+    username = (username or "").strip()
+    password = password or ""
+    if not username or not password:
+        raise ValueError("Identifiant et mot de passe Proxeema / Quantalys requis.")
+
+    sess = requests.Session()
+    sess.headers.update(
+        {
+            "User-Agent": (
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            ),
+            "Accept-Language": "fr-FR,fr;q=0.9,en-US;q=0.8,en;q=0.7",
+        }
+    )
+
+    resp = sess.get(QUANTALYS_STELLIUM_URL, allow_redirects=True, timeout=timeout)
+    resp.raise_for_status()
+
+    # Suivre les éventuelles redirections JavaScript anti-bot (window.location.href)
+    for _ in range(5):
+        m_js = re.search(r"window\.location\.href\s*=\s*['\"]([^'\"]+)['\"]", resp.text)
+        if not m_js:
+            break
+        next_url = urljoin(resp.url, html_lib.unescape(m_js.group(1)))
+        resp = sess.get(next_url, allow_redirects=True, timeout=timeout)
+        resp.raise_for_status()
+
+    if "reseau.prodemial.fr/cas/login" in resp.url or 'name="execution"' in resp.text:
+        exec_match = re.search(r'name="execution"\s+value="([^"]+)"', resp.text)
+        if not exec_match:
+            raise RuntimeError("Impossible d'extraire le jeton d'exécution CAS pour Quantalys Optimiz-Portfolio.")
+        execution_token = exec_match.group(1)
+
+        action_match = re.search(r'<form[^>]*id="fm1"[^>]*action="([^"]+)"', resp.text) or re.search(
+            r'<form[^>]*action="([^"]+)"[^>]*id="fm1"', resp.text
+        )
+        post_url = urljoin(resp.url, html_lib.unescape(action_match.group(1))) if action_match else resp.url
+
+        resp = sess.post(
+            post_url,
+            data={
+                "username": username,
+                "password": password,
+                "execution": execution_token,
+                "_eventId": "submit",
+                "geolocation": "",
+            },
+            allow_redirects=True,
+            timeout=timeout,
+        )
+        resp.raise_for_status()
+
+        for _ in range(5):
+            m_js = re.search(r"window\.location\.href\s*=\s*['\"]([^'\"]+)['\"]", resp.text)
+            if not m_js:
+                break
+            next_url = urljoin(resp.url, html_lib.unescape(m_js.group(1)))
+            resp = sess.get(next_url, allow_redirects=True, timeout=timeout)
+            resp.raise_for_status()
+
+    if "reseau.prodemial.fr/cas/login" in resp.url or 'id="fm1"' in resp.text:
+        raise ValueError("Identifiant ou mot de passe Proxeema / Quantalys incorrect.")
+
+    return sess
+
+
+def extract_portfolio_funds_from_exports(include_structured: bool = False) -> dict:
+    """
+    Extrait la liste unique des supports (Code ISIN, Support, Type) présents dans le dernier
+    export `00_Exports/2_Situations_Detaillées/*.csv`.
+    Par défaut, exclut les supports en euros (`Support en euro`) ainsi que les produits structurés
+    (`Produits Structurés`, sauf si `include_structured=True`).
+    """
+    alloc_dir = Path(REAL_DATA_ALLOCATIONS_PATH)
+    csv_files = sorted(alloc_dir.glob("*.csv"), key=lambda p: p.stat().st_mtime, reverse=True)
+    if not csv_files:
+        raise FileNotFoundError(
+            f"Aucun fichier CSV de situations détaillées trouvé dans {alloc_dir}. "
+            "Veuillez d'abord importer les supports depuis Proxeema."
+        )
+
+    latest_csv = csv_files[0]
+    raw_bytes = latest_csv.read_bytes()
+    text_content = None
+    for enc in ("utf-8-sig", "utf-8", "cp1252", "latin-1"):
+        try:
+            text_content = raw_bytes.decode(enc)
+            break
+        except UnicodeDecodeError:
+            continue
+    if text_content is None:
+        text_content = raw_bytes.decode("latin-1", errors="replace")
+
+    reader = csv.DictReader(text_content.splitlines(), delimiter=";")
+    unique_by_isin: dict[str, dict] = {}
+    for row in reader:
+        isin = (row.get("Code ISIN") or "").strip()
+        support = (row.get("Support") or "").strip()
+        support_type = (row.get("Type") or "").strip()
+        if not isin:
+            continue
+        if isin not in unique_by_isin:
+            unique_by_isin[isin] = {
+                "code_isin": isin,
+                "support": support,
+                "type": support_type,
+            }
+
+    target_funds: list[dict] = []
+    excluded_supports: list[dict] = []
+
+    for isin, info in unique_by_isin.items():
+        stype = info["type"]
+        if stype.lower() == "support en euro":
+            excluded_supports.append({**info, "raison": "Fonds en euros (non coté dans Quantalys)"})
+        elif not include_structured and "structur" in stype.lower():
+            excluded_supports.append({**info, "raison": "Produit structuré exclu par défaut"})
+        else:
+            target_funds.append(info)
+
+    return {
+        "source_file": latest_csv,
+        "all_unique_count": len(unique_by_isin),
+        "target_funds": target_funds,
+        "excluded_supports": excluded_supports,
+    }
+
+
+def _query_quantalys_recherche_data(
+    sess: requests.Session,
+    search_text: str,
+    timeout: int = 45,
+    id_contrat: int | None = None,
+    length: int = 500,
+    open_to_buy_only: bool = True,
+) -> list[dict]:
+    """
+    Interroge l'endpoint DataTables `POST /Recherche/Data` de Quantalys Optimiz-Portfolio
+    pour résoudre un lot de codes ISIN (séparés par retour à la ligne) ou un nom de support.
+    """
+    cols = [
+        "ID_Produit",
+        "cTypeFinancialItem",
+        "cClasseFinancialItem",
+        "sTypeFinancialObject",
+        "checkbox",
+        "sNom",
+        "sCodeISIN",
+        "sNomCategorie",
+        "nSRRI",
+    ]
+    payload: dict[str, str] = {
+        "draw": "1",
+        "start": "0",
+        "length": str(int(length)),
+        "order[0][column]": "5",
+        "order[0][dir]": "asc",
+        "Values.isTypeProduitV2": "true",
+        "Values.sNomOrISIN": search_text,
+        "sNomOrISIN": search_text,
+        "Values.isForProposition": "false",
+    }
+    if open_to_buy_only:
+        payload["Values.bOuvertAchat"] = "true"
+    if id_contrat is not None and int(id_contrat) > 0:
+        payload["Values.lstContrats[0]"] = str(int(id_contrat))
+    for idx, col in enumerate(cols):
+        payload[f"columns[{idx}][name]"] = col
+
+    resp = sess.post(
+        f"{QUANTALYS_BASE_URL}/Recherche/Data",
+        data=payload,
+        headers={
+            "X-Requested-With": "XMLHttpRequest",
+            "Accept": "application/json, text/javascript, */*; q=0.01",
+            "Referer": QUANTALYS_STELLIUM_URL,
+        },
+        timeout=timeout,
+    )
+    resp.raise_for_status()
+    return (resp.json() or {}).get("data") or []
+
+
+def _resolve_quantalys_products(
+    sess: requests.Session,
+    target_funds: list[dict],
+    timeout: int = 45,
+) -> dict:
+    """
+    Résout chaque support du portefeuille en produit Quantalys (`ID_Produit`, `cTypeFinancialItem`,
+    `cClasseFinancialItem`, `sCodeISIN`, `sNom`).
+    Si un code assureur spécifique (ex: `IGP11000043C` ou `QS0002005277` pour `SCI Capimmo`)
+    n'est pas reconnu par son code ISIN, tente une résolution par le nom exact du support.
+    """
+    if not target_funds:
+        return {
+            "unique_products": [],
+            "resolved_funds": [],
+            "alias_mappings": [],
+            "unresolved_funds": [],
+        }
+
+    isin_list = [f["code_isin"] for f in target_funds]
+    batch_rows = _query_quantalys_recherche_data(sess, "\n".join(isin_list), timeout=timeout)
+    by_isin: dict[str, dict] = {}
+    for row in batch_rows:
+        code = str(row.get("sCodeISIN") or "").strip().upper()
+        if code and code not in by_isin:
+            by_isin[code] = row
+
+    unique_products_by_id: dict[int, dict] = {}
+    resolved_funds: list[dict] = []
+    alias_mappings: list[dict] = []
+    unresolved_funds: list[dict] = []
+
+    for fund in target_funds:
+        code_upper = fund["code_isin"].strip().upper()
+        q_row = by_isin.get(code_upper)
+        matched_by = "ISIN"
+
+        if not q_row and fund.get("support"):
+            support_name = fund["support"].strip()
+            name_rows = _query_quantalys_recherche_data(sess, support_name, timeout=timeout)
+            norm_target = re.sub(r"\s+", " ", support_name).lower()
+            for cand in name_rows:
+                cand_name = re.sub(r"\s+", " ", str(cand.get("sNom") or "").strip()).lower()
+                if cand_name == norm_target or cand_name.startswith(norm_target):
+                    q_row = cand
+                    matched_by = f"Nom ({cand.get('sCodeISIN')})"
+                    break
+
+        if not q_row:
+            unresolved_funds.append(
+                {
+                    **fund,
+                    "raison": "Introuvable dans la base Quantalys Optimiz-Portfolio",
+                }
+            )
+            continue
+
+        id_produit = int(q_row["ID_Produit"])
+        c_type = int(q_row.get("cTypeFinancialItem") or 1)
+        c_classe = int(q_row.get("cClasseFinancialItem") or 0)
+        q_isin = str(q_row.get("sCodeISIN") or "").strip()
+        q_nom = str(q_row.get("sNom") or "").strip()
+
+        if id_produit not in unique_products_by_id:
+            unique_products_by_id[id_produit] = {
+                "ID_Produit": id_produit,
+                "cTypeFinancialItem": c_type,
+                "cClasseFinancialItem": c_classe,
+                "sCodeISIN": q_isin,
+                "sNom": q_nom,
+            }
+
+        resolved_funds.append(
+            {
+                "code_isin_portefeuille": fund["code_isin"],
+                "support_portefeuille": fund["support"],
+                "type_portefeuille": fund["type"],
+                "code_isin_quantalys": q_isin,
+                "nom_quantalys": q_nom,
+                "id_produit": id_produit,
+                "mode_resolution": matched_by,
+            }
+        )
+
+        if q_isin.upper() != code_upper:
+            alias_mappings.append(
+                {
+                    "portfolio_isin": fund["code_isin"],
+                    "portfolio_support": fund["support"],
+                    "quantalys_isin": q_isin,
+                    "quantalys_nom": q_nom,
+                }
+            )
+
+    return {
+        "unique_products": list(unique_products_by_id.values()),
+        "resolved_funds": resolved_funds,
+        "alias_mappings": alias_mappings,
+        "unresolved_funds": unresolved_funds,
+    }
+
+
+def _append_alias_isin_rows_to_csv(csv_text: str, alias_mappings: list[dict]) -> tuple[str, int]:
+    """
+    Duplique les lignes d'historique des fonds résolus par nom sous leur code ISIN assureur
+    (ex: `IGP11000043C` et `QS0002005277` à partir de `FR0014004GX5` pour `SCI Capimmo`),
+    afin que les vues qui joignent par `Code ISIN` trouvent directement l'historique.
+    """
+    if not alias_mappings:
+        return csv_text, 0
+
+    lines = csv_text.splitlines()
+    if not lines:
+        return csv_text, 0
+
+    by_quantalys_isin: dict[str, list[dict]] = {}
+    for mapping in alias_mappings:
+        q_isin = mapping["quantalys_isin"].strip().upper()
+        by_quantalys_isin.setdefault(q_isin, []).append(mapping)
+
+    extra_lines: list[str] = []
+    for line in lines[1:]:
+        parts = line.split(";")
+        if len(parts) < 5:
+            continue
+        row_isin = parts[0].strip().upper()
+        if row_isin in by_quantalys_isin:
+            for mapping in by_quantalys_isin[row_isin]:
+                alias_isin = mapping["portfolio_isin"]
+                base_nom = parts[2].strip()
+                alias_nom = f"{base_nom} ({alias_isin})"
+                new_parts = [alias_isin, parts[1], alias_nom, parts[3], parts[4]]
+                extra_lines.append(";".join(new_parts))
+
+    if not extra_lines:
+        return csv_text, 0
+
+    sep = "\r\n" if "\r\n" in csv_text else "\n"
+    base_clean = csv_text.rstrip("\r\n")
+    return base_clean + sep + sep.join(extra_lines) + sep, len(extra_lines)
+
+
+def fetch_and_save_quantalys_top10_csv(
+    username: str,
+    password: str,
+    allocation_name: str = "Top 10 test",
+    include_structured: bool = False,
+    archive_previous: bool = True,
+    output_filename: str = DEFAULT_TOP10_CSV_FILENAME,
+    progress_callback=None,
+) -> dict:
+    """
+    Automatise la mise à jour complète du fichier d'historique des fonds (`Export_Top_10_test.csv`) :
+    1. Récupère tous les fonds utilisés dans le dernier export des supports du portefeuille.
+    2. S'authentifie sur Quantalys Optimiz-Portfolio (`https://optimiz-portfolio.quantalys.com/Stellium`).
+    3. Résout les supports dans le référentiel Quantalys.
+    4. Crée ou met à jour l'allocation iso-weight (`allocation_name`) sur Optimiz-Portfolio.
+    5. Télécharge l'historique quotidien des performances en CSV et l'enregistre dans `00_Exports/3_Fonds/`.
+    """
+    def _notify(step: int, total_steps: int, message: str):
+        if progress_callback:
+            progress_callback(step, total_steps, message)
+
+    total_steps = 6
+    _notify(1, total_steps, "Extraction des supports utilisés dans le portefeuille...")
+    extracted = extract_portfolio_funds_from_exports(include_structured=include_structured)
+    target_funds = extracted["target_funds"]
+    if not target_funds:
+        raise RuntimeError("Aucun fonds éligible n'a été trouvé dans l'export des situations détaillées.")
+
+    _notify(2, total_steps, "Authentification CAS sur Quantalys Optimiz-Portfolio...")
+    sess = authenticate_quantalys(username, password)
+
+    _notify(
+        3,
+        total_steps,
+        f"Résolution de {len(target_funds)} supports dans le référentiel Quantalys...",
+    )
+    resolution = _resolve_quantalys_products(sess, target_funds)
+    unique_products = resolution["unique_products"]
+    if not unique_products:
+        raise RuntimeError("Aucun des supports du portefeuille n'a pu être résolu dans Quantalys.")
+
+    _notify(
+        4,
+        total_steps,
+        f"Mise à jour de l'allocation iso-weight « {allocation_name} » ({len(unique_products)} fonds)...",
+    )
+    ajax_headers = {
+        "X-Requested-With": "XMLHttpRequest",
+        "Accept": "application/json, text/javascript, */*; q=0.01",
+        "Referer": QUANTALYS_STELLIUM_URL,
+    }
+
+    # Rechercher si l'allocation existe déjà parmi les allocations personnelles de l'utilisateur
+    r_list = sess.post(
+        f"{QUANTALYS_BASE_URL}/Stellium/Allocation/List",
+        data={"draw": 1, "start": 0, "length": 100, "Nom": ""},
+        headers=ajax_headers,
+        timeout=30,
+    )
+    r_list.raise_for_status()
+    alloc_items = (r_list.json() or {}).get("data") or []
+    target_name_norm = allocation_name.strip().lower()
+    existing_alloc = next(
+        (
+            a
+            for a in alloc_items
+            if a.get("isMine") and str(a.get("sNom") or "").strip().lower() == target_name_norm
+        ),
+        None,
+    )
+
+    if existing_alloc:
+        id_port = int(existing_alloc["ID_Port"])
+        # S'assurer que le contrat est positionné sur -1 ("Aucun contrat spécifié") pour accepter tous les fonds
+        sess.post(
+            f"{QUANTALYS_BASE_URL}/Stellium/Allocation/UpdateAllocationNameAndContrat",
+            json={"ID_Port": id_port, "sNom": allocation_name.strip(), "ID_Bassin": "-1"},
+            headers={**ajax_headers, "Content-Type": "application/json; charset=UTF-8"},
+            timeout=30,
+        )
+        # Récupérer les lignes actuelles de l'allocation pour les remplacer proprement
+        r_compo = sess.get(
+            f"{QUANTALYS_BASE_URL}/Portefeuille/ReloadTableauComposition",
+            params={"id": id_port},
+            headers={"X-Requested-With": "XMLHttpRequest", "Referer": QUANTALYS_STELLIUM_URL},
+            timeout=30,
+        )
+        r_compo.raise_for_status()
+        old_rows = re.findall(
+            r'class="text-vertical-middle js-ventilation-item"\s+data-produit-id="(\d+)"\s+'
+            r'data-produit-type="([^"]+)"\s+data-produit-classe="([^"]+)"[^>]*?'
+            r'data-produit-poche="(\d+)"',
+            r_compo.text,
+            re.S,
+        )
+        if old_rows:
+            lst_to_delete = [
+                {
+                    "ID_Produit": int(pid),
+                    "cTypeFinancialItem": ptype,
+                    "cClasseFinancialItem": pcls,
+                }
+                for pid, ptype, pcls, _ in old_rows
+            ]
+            lst_poches = [int(poche) for _, _, _, poche in old_rows]
+            r_del = sess.post(
+                f"{QUANTALYS_BASE_URL}/Portefeuille/DeleteProduits",
+                json={
+                    "id": id_port,
+                    "lstProduitsToDelete": lst_to_delete,
+                    "lstIdsPoche": lst_poches,
+                },
+                headers={
+                    "X-Requested-With": "XMLHttpRequest",
+                    "Content-Type": "application/json; charset=UTF-8",
+                    "Referer": QUANTALYS_STELLIUM_URL,
+                },
+                timeout=60,
+            )
+            r_del.raise_for_status()
+    else:
+        create_payload = {
+            "sNom": allocation_name.strip(),
+            "sTypePtf": "model",
+            "sIdEnveloppe": "-1",
+            "sCurrency": "EUR",
+            "sTypeCreation": "poids",
+            "sEnveloppe": "",
+            "bFraisRecurrent": "",
+            "sFreqPrelevement": "",
+            "dtOuverture": None,
+            "sNumero": "",
+            "nFrais": None,
+            "sCptCible": [],
+            "SRRI": "",
+            "sNomCptTitre": "",
+            "nFraisEntree": None,
+            "nFraisArbitrage": None,
+        }
+        r_create = sess.post(
+            f"{QUANTALYS_BASE_URL}/Portefeuille/CreationManuelle",
+            json=create_payload,
+            headers={**ajax_headers, "Content-Type": "application/json; charset=UTF-8"},
+            timeout=30,
+        )
+        r_create.raise_for_status()
+        create_data = r_create.json() or {}
+        if not create_data.get("ID_Port"):
+            raise RuntimeError(f"Échec de la création de l'allocation Quantalys : {r_create.text[:300]}")
+        id_port = int(create_data["ID_Port"])
+
+    # Ajouter tous les fonds résolus dans l'allocation
+    lst_produits_add = [
+        {
+            "ID_Produit": p["ID_Produit"],
+            "cTypeFinancialItem": p["cTypeFinancialItem"],
+            "cClasseFinancialItem": p["cClasseFinancialItem"],
+            "nModeCalcul": 0,
+        }
+        for p in unique_products
+    ]
+    r_add = sess.post(
+        f"{QUANTALYS_BASE_URL}/Portefeuille/AddProduits",
+        json={"id": id_port, "lstProduits": lst_produits_add},
+        headers={
+            "X-Requested-With": "XMLHttpRequest",
+            "Content-Type": "application/json; charset=UTF-8",
+            "Referer": QUANTALYS_STELLIUM_URL,
+        },
+        timeout=90,
+    )
+    r_add.raise_for_status()
+
+    added_rows = re.findall(
+        r'class="text-vertical-middle js-ventilation-item"\s+data-produit-id="(\d+)"\s+'
+        r'data-produit-type="([^"]+)"\s+data-produit-classe="([^"]+)"',
+        r_add.text,
+        re.S,
+    )
+    if not added_rows:
+        r_compo2 = sess.get(
+            f"{QUANTALYS_BASE_URL}/Portefeuille/ReloadTableauComposition",
+            params={"id": id_port},
+            headers={"X-Requested-With": "XMLHttpRequest", "Referer": QUANTALYS_STELLIUM_URL},
+            timeout=30,
+        )
+        r_compo2.raise_for_status()
+        added_rows = re.findall(
+            r'class="text-vertical-middle js-ventilation-item"\s+data-produit-id="(\d+)"\s+'
+            r'data-produit-type="([^"]+)"\s+data-produit-classe="([^"]+)"',
+            r_compo2.text,
+            re.S,
+        )
+
+    if not added_rows:
+        raise RuntimeError("Aucun produit n'a pu être ajouté dans l'allocation Quantalys Optimiz-Portfolio.")
+
+    _notify(
+        5,
+        total_steps,
+        f"Application de la pondération iso-weight ({100.0 / len(added_rows):.2f} % par fonds)...",
+    )
+    n_added = len(added_rows)
+    base_bp = 10000 // n_added
+    rem_bp = 10000 - (base_bp * n_added)
+    list_produits_weights = []
+    for idx, (pid, ptype, pcls) in enumerate(added_rows):
+        bp = base_bp + (1 if idx < rem_bp else 0)
+        list_produits_weights.append(
+            {
+                "cProduit": {
+                    "cProduitIdentifier": {
+                        "ID_Produit": int(pid),
+                        "cTypeFinancialItem": ptype,
+                        "cClasseFinancialItem": pcls,
+                    },
+                    "sNom": "",
+                    "sCodeISIN": "",
+                    "sCurrency": "",
+                    "nNbEtoile": 0,
+                    "nSRRI": 0,
+                    "cGroupeCat": 0,
+                },
+                "nPoids": round(bp / 10000.0, 6),
+                "nMontant": 0,
+            }
+        )
+
+    r_upd = sess.post(
+        f"{QUANTALYS_BASE_URL}/Portefeuille/UpdateProduitMontantAndPoids",
+        json={"idPort": id_port, "listProduits": list_produits_weights},
+        headers={
+            "X-Requested-With": "XMLHttpRequest",
+            "Content-Type": "application/json; charset=UTF-8",
+            "Referer": QUANTALYS_STELLIUM_URL,
+        },
+        timeout=60,
+    )
+    r_upd.raise_for_status()
+
+    sess.get(
+        f"{QUANTALYS_BASE_URL}/Stellium/Allocation/RemoveFromCache",
+        params={"portfolioId": id_port},
+        headers=ajax_headers,
+        timeout=30,
+    )
+
+    _notify(6, total_steps, "Téléchargement de l'historique des performances (CSV)...")
+    # Charger la synthèse pour initialiser le calcul du portefeuille côté serveur
+    sess.get(
+        f"{QUANTALYS_BASE_URL}/Portefeuille/Synthese/{id_port}",
+        headers={"Referer": QUANTALYS_STELLIUM_URL},
+        timeout=60,
+    )
+    dt_visu = datetime.now().strftime("%m/%d/%Y 00:00:00")
+    r_exp = sess.get(
+        f"{QUANTALYS_BASE_URL}/Portefeuille/ExportPerfs",
+        params={
+            "Areas": "Portefeuille",
+            "ID_Port": id_port,
+            "cTypeFinancialItem": "PORTEFEUILLE",
+            "dtVisualisation": dt_visu,
+            "currency": "EUR",
+        },
+        headers={"Referer": f"{QUANTALYS_BASE_URL}/Portefeuille/Synthese/{id_port}"},
+        timeout=90,
+    )
+    r_exp.raise_for_status()
+
+    raw_csv_bytes = r_exp.content
+    csv_text = raw_csv_bytes.decode("utf-8-sig", errors="replace")
+    if not csv_text.startswith("Code ISIN;"):
+        raise RuntimeError(
+            f"Le contenu téléchargé depuis Quantalys n'est pas un export CSV valide : {csv_text[:200]}"
+        )
+
+    csv_text, alias_rows_added = _append_alias_isin_rows_to_csv(csv_text, resolution["alias_mappings"])
+
+    fonds_dir = Path(REAL_DATA_FONDS_PATH)
+    old_fonds_dir = Path(BASE_EXPORTS_PATH) / "old" / "3_Fonds"
+    fonds_dir.mkdir(parents=True, exist_ok=True)
+    target_path = fonds_dir / output_filename
+
+    if archive_previous:
+        old_fonds_dir.mkdir(parents=True, exist_ok=True)
+        for existing_csv in fonds_dir.glob("*.csv"):
+            timestamp_suffix = datetime.fromtimestamp(existing_csv.stat().st_mtime).strftime("%Y%m%d_%H%M%S")
+            archived_name = f"{existing_csv.stem}_{timestamp_suffix}{existing_csv.suffix}"
+            shutil.move(str(existing_csv), str(old_fonds_dir / archived_name))
+
+    # Encoder en latin-1 (sans BOM) pour compatibilité directe avec pd.read_csv(..., encoding='latin-1')
+    encoded_bytes = csv_text.encode("latin-1", errors="replace")
+    target_path.write_bytes(encoded_bytes)
+
+    lines = csv_text.splitlines()
+    portfolio_dates: list[datetime] = []
+    for line in lines[1:]:
+        if line.startswith("Portefeuille;"):
+            parts = line.split(";")
+            if len(parts) >= 4:
+                try:
+                    portfolio_dates.append(datetime.strptime(parts[3].strip(), "%d/%m/%Y"))
+                except ValueError:
+                    pass
+
+    min_date_str = min(portfolio_dates).strftime("%d/%m/%Y") if portfolio_dates else None
+    max_date_str = max(portfolio_dates).strftime("%d/%m/%Y") if portfolio_dates else None
+
+    return {
+        "file_path": target_path,
+        "size_bytes": len(encoded_bytes),
+        "line_count": len(lines),
+        "allocation_id": id_port,
+        "allocation_name": allocation_name.strip(),
+        "source_supports_file": extracted["source_file"],
+        "unique_products_count": len(added_rows),
+        "resolved_funds": resolution["resolved_funds"],
+        "alias_mappings": resolution["alias_mappings"],
+        "alias_rows_added": alias_rows_added,
+        "excluded_supports": extracted["excluded_supports"],
+        "unresolved_funds": resolution["unresolved_funds"],
+        "min_portfolio_date": min_date_str,
+        "max_portfolio_date": max_date_str,
+    }
+
+
+def _normalize_fund_label(text: str) -> str:
+    """Normalise un libellé de fonds (sans accents, minuscules, espaces condensés)."""
+    cleaned = html_lib.unescape(str(text or "")).strip()
+    decomposed = unicodedata.normalize("NFKD", cleaned)
+    ascii_str = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    return re.sub(r"\s+", " ", ascii_str).strip().lower()
+
+
+def _parse_fr_float(raw: str) -> float:
+    """Convertit un nombre formaté FR (espaces insécables, virgule) en float."""
+    cleaned = (
+        html_lib.unescape(str(raw or ""))
+        .replace("\u202f", "")
+        .replace("\xa0", "")
+        .replace(" ", "")
+        .replace("%", "")
+        .replace("€", "")
+        .strip()
+        .replace(",", ".")
+    )
+    if not cleaned:
+        return 0.0
+    try:
+        return float(cleaned)
+    except ValueError:
+        return 0.0
+
+
+def _strip_html_tags(raw: str) -> str:
+    """Supprime les balises HTML d'un fragment et nettoie les espaces."""
+    text = re.sub(r"<[^>]+>", " ", str(raw or ""))
+    return re.sub(r"\s+", " ", html_lib.unescape(text)).strip()
+
+
+def _extract_attr(tag_html: str, attr_name: str, default: str = "") -> str:
+    """Extrait la valeur d'un attribut HTML dans une balise."""
+    m = re.search(rf'{re.escape(attr_name)}\s*=\s*"([^"]*)"', tag_html, re.I)
+    if not m:
+        m = re.search(rf"{re.escape(attr_name)}\s*=\s*'([^']*)'", tag_html, re.I)
+    return html_lib.unescape(m.group(1)) if m else default
+
+
+def _parse_projection_header_html(html_text: str) -> dict:
+    """Extrait les métadonnées d'en-tête depuis `/Stellium/Projection/GetProjectionHeader`."""
+    def _input_val(field_id: str) -> str:
+        m = re.search(rf'<input[^>]*\bid\s*=\s*"{re.escape(field_id)}"[^>]*>', html_text, re.I)
+        return _extract_attr(m.group(0), "value") if m else ""
+
+    return {
+        "contrat_name": _input_val("ContratName").strip(),
+        "contract_number": _input_val("ContractNumber").strip(),
+        "contract_valuation": _parse_fr_float(_input_val("ContractValuation")),
+    }
+
+
+def _parse_projection_composition_html(html_text: str) -> list[dict]:
+    """
+    Parse les lignes `<tr class="... js-ventilation-item">` retournées par
+    `POST /Stellium/Projection/GetComposition`.
+    """
+    items: list[dict] = []
+    pattern = re.compile(r'(<tr\b[^>]*\bjs-ventilation-item\b[^>]*>)(.*?)</tr>', re.S | re.I)
+    for m in pattern.finditer(html_text):
+        open_tag, inner = m.group(1), m.group(2)
+        pid_str = _extract_attr(open_tag, "data-produit-id")
+        if not pid_str.isdigit():
+            continue
+        id_produit = int(pid_str)
+        type_produit = _extract_attr(open_tag, "data-produit-type").strip()
+        classe_produit = _extract_attr(open_tag, "data-produit-classe").strip()
+        compo_str = _extract_attr(open_tag, "data-compo-id")
+        compo_id = int(compo_str) if compo_str.isdigit() else 0
+        fonds_ferme = _extract_attr(open_tag, "data-produit-ferme").strip().lower() == "true"
+
+        tds = re.findall(r"<td\b[^>]*>(.*?)</td>", inner, re.S | re.I)
+        nom = ""
+        m_nom = re.search(r'<a[^>]*href="/Produit/\d+"[^>]*>(.*?)</a>', inner, re.S | re.I)
+        if m_nom:
+            nom = _strip_html_tags(m_nom.group(1))
+        elif len(tds) >= 3:
+            nom = _strip_html_tags(tds[2])
+
+        isin = _strip_html_tags(tds[3]) if len(tds) >= 4 else ""
+        sri = _strip_html_tags(tds[4]) if len(tds) >= 5 else ""
+        categorie = _strip_html_tags(tds[5]) if len(tds) >= 6 else ""
+
+        m_poids = re.search(
+            r'<input[^>]*\bjs-ventilation-item-poids-actual\b[^>]*>',
+            inner,
+            re.S | re.I,
+        )
+        poids_actuel = (
+            _parse_fr_float(_extract_attr(m_poids.group(0), "value"))
+            if m_poids
+            else _parse_fr_float(_extract_attr(open_tag, "data-produit-poids"))
+        )
+
+        m_amt = re.search(
+            r'<input[^>]*\bjs-ventilation-item-amount-actual\b[^>]*>',
+            inner,
+            re.S | re.I,
+        )
+        montant_actuel = (
+            _parse_fr_float(_extract_attr(m_amt.group(0), "value"))
+            if m_amt
+            else _parse_fr_float(_extract_attr(open_tag, "data-produit-montant"))
+        )
+
+        items.append(
+            {
+                "id_produit": id_produit,
+                "type_produit": type_produit,
+                "classe_produit": classe_produit,
+                "compo_id": compo_id,
+                "fonds_ferme": fonds_ferme,
+                "nom": nom,
+                "isin": isin.strip().upper(),
+                "sri": sri,
+                "categorie": categorie,
+                "poids_actuel": poids_actuel,
+                "montant_actuel": montant_actuel,
+            }
+        )
+    return items
+
+
+def _quantalys_import_contract(
+    sess: requests.Session,
+    numero_contrat: str,
+    timeout: int = 90,
+) -> dict:
+    """
+    Remonte un contrat Proxeema sur Optimiz-Portfolio via `/Stellium/ContratImport/Import`
+    et retourne `{id_port_origin, id_contrat, nom_contrat, numero_contrat_utilise}`.
+    """
+    raw_num = str(numero_contrat or "").strip()
+    if not raw_num:
+        raise ValueError("Le numéro de contrat Proxeema est requis pour l'import Quantalys.")
+
+    candidates = [raw_num]
+    if " " in raw_num:
+        candidates.append(raw_num.replace(" ", ""))
+
+    last_error = ""
+    for cand in dict.fromkeys(candidates):
+        r_form = sess.get(f"{QUANTALYS_BASE_URL}/Stellium/ContratImport", timeout=timeout)
+        r_form.raise_for_status()
+        m_tok = re.search(r'name="__RequestVerificationToken"[^>]*value="([^"]+)"', r_form.text)
+        if not m_tok:
+            raise RuntimeError("Jeton CSRF introuvable sur la page d'import contrat Optimiz-Portfolio.")
+
+        r_imp = sess.post(
+            f"{QUANTALYS_BASE_URL}/Stellium/ContratImport/Import",
+            data={"__RequestVerificationToken": m_tok.group(1), "NumeroContrat": cand},
+            timeout=timeout,
+            allow_redirects=True,
+        )
+        r_imp.raise_for_status()
+
+        m_port = re.search(r"/Portefeuille/Synthese/(\d+)", r_imp.url, re.I)
+        if m_port:
+            id_port_origin = int(m_port.group(1))
+            m_contrat = re.search(r'<input[^>]*\bid="ID_Contrat"[^>]*>', r_imp.text, re.I)
+            id_contrat = int(_extract_attr(m_contrat.group(0), "value") or 0) if m_contrat else 0
+            m_nom = re.search(r'class="nomContrat"[^>]*>(.*?)</', r_imp.text, re.S | re.I)
+            nom_contrat = _strip_html_tags(m_nom.group(1)) if m_nom else ""
+            return {
+                "id_port_origin": id_port_origin,
+                "id_contrat": id_contrat,
+                "nom_contrat": nom_contrat,
+                "numero_contrat_utilise": cand,
+            }
+
+        m_alert = re.search(
+            r'class="[^"]*alert-danger[^"]*"[^>]*>(.*?)</div>',
+            r_imp.text,
+            re.S | re.I,
+        )
+        last_error = _strip_html_tags(m_alert.group(1)) if m_alert else f"Redirection inattendue vers {r_imp.url}"
+
+    raise RuntimeError(
+        f"Impossible d'importer le contrat '{raw_num}' sur Quantalys Optimiz-Portfolio : {last_error}"
+    )
+
+
+def _quantalys_open_projection(
+    sess: requests.Session,
+    id_port_origin: int,
+    timeout: int = 90,
+) -> dict:
+    """
+    Ouvre un portefeuille de projection à partir de `id_port_origin` et lit son en-tête
+    et sa composition initiale.
+    """
+    r_proj = sess.get(
+        f"{QUANTALYS_BASE_URL}/Stellium/Allocation/Projection",
+        params={"ID_Port": int(id_port_origin)},
+        headers={"X-Requested-With": "XMLHttpRequest", "Referer": f"{QUANTALYS_BASE_URL}/Portefeuille/Synthese/{id_port_origin}"},
+        timeout=timeout,
+    )
+    r_proj.raise_for_status()
+    proj_json = r_proj.json() or {}
+    redir = str(proj_json.get("redirectUrl") or proj_json.get("RedirectUrl") or "")
+    m_id = re.search(r"Id_Port=(\d+)", redir, re.I)
+    if not m_id:
+        raise RuntimeError(f"Réponse inattendue de /Stellium/Allocation/Projection : {r_proj.text[:300]}")
+    id_port = int(m_id.group(1))
+
+    proj_referer = urljoin(QUANTALYS_BASE_URL, redir)
+    r_hdr = sess.get(
+        f"{QUANTALYS_BASE_URL}/Stellium/Projection/GetProjectionHeader",
+        params={"Id_Port": id_port, "Id_PortOrigin": int(id_port_origin)},
+        headers={"X-Requested-With": "XMLHttpRequest", "Referer": proj_referer},
+        timeout=timeout,
+    )
+    r_hdr.raise_for_status()
+    header_info = _parse_projection_header_html(r_hdr.text)
+
+    r_comp = sess.post(
+        f"{QUANTALYS_BASE_URL}/Stellium/Projection/GetComposition",
+        json={
+            "Id_Port": id_port,
+            "Id_PortOrigin": int(id_port_origin),
+            "ProjectionIdentity": {
+                "ContractValuation": 0,
+                "OperationAmount": 0,
+                "TotalDinvest": 0,
+                "TotalInvest": 0,
+                "TotalSituationCible": 0,
+                "NatureOperation": "VersementComplementaire",
+                "Fees": 0,
+            },
+        },
+        headers={
+            "X-Requested-With": "XMLHttpRequest",
+            "Content-Type": "application/json; charset=UTF-8",
+            "Referer": proj_referer,
+        },
+        timeout=timeout,
+    )
+    r_comp.raise_for_status()
+    lignes = _parse_projection_composition_html(r_comp.text)
+
+    return {
+        "id_port": id_port,
+        "id_port_origin": int(id_port_origin),
+        "proj_referer": proj_referer,
+        "header": header_info,
+        "lignes": lignes,
+    }
+
+
+def _quantalys_delete_projected_portefeuille(
+    sess: requests.Session,
+    id_port: int,
+    timeout: int = 30,
+) -> None:
+    """Supprime un portefeuille projeté temporaire sur Optimiz-Portfolio."""
+    try:
+        sess.post(
+            f"{QUANTALYS_BASE_URL}/Stellium/Projection/DeleteProjectedPortefeuille",
+            data={"Id_Port": int(id_port)},
+            headers={"X-Requested-With": "XMLHttpRequest", "Referer": QUANTALYS_STELLIUM_URL},
+            timeout=timeout,
+        )
+    except Exception:
+        pass
+
+
+def search_quantalys_funds(
+    username: str,
+    password: str,
+    query: str,
+    id_contrat: int | None = None,
+    limit: int = 25,
+    open_to_buy_only: bool = True,
+    timeout: int = 45,
+) -> list[dict]:
+    """
+    Recherche des supports dans Quantalys Optimiz-Portfolio (optionnellement filtrés
+    sur le bassin d'un contrat via `id_contrat`).
+    """
+    clean_query = str(query or "").strip()
+    if not clean_query:
+        return []
+    sess = authenticate_quantalys(username, password, timeout=timeout)
+    rows = _query_quantalys_recherche_data(
+        sess,
+        clean_query,
+        timeout=timeout,
+        id_contrat=id_contrat,
+        length=limit,
+        open_to_buy_only=open_to_buy_only,
+    )
+    results: list[dict] = []
+    for row in rows:
+        pid = row.get("ID_Produit")
+        if pid is None:
+            continue
+        results.append(
+            {
+                "id_produit": int(pid),
+                "isin": str(row.get("sCodeISIN") or "").strip().upper(),
+                "nom": str(row.get("sNom") or "").strip(),
+                "categorie": str(row.get("sNomCategorie") or "").strip(),
+                "sri": str(row.get("nSRRI") or "").strip(),
+                "c_type": int(row.get("cTypeFinancialItem") or 1),
+                "c_classe": int(row.get("cClasseFinancialItem") or 0),
+            }
+        )
+    return results
+
+
+def import_quantalys_contract_allocation(
+    username: str,
+    password: str,
+    numero_contrat: str,
+    timeout: int = 90,
+) -> dict:
+    """
+    Remonte un contrat Proxeema dans Optimiz-Portfolio, lit son allocation détaillée et son
+    identifiant bassin (`id_contrat`), puis supprime la projection temporaire ouverte.
+    """
+    sess = authenticate_quantalys(username, password, timeout=timeout)
+    imported = _quantalys_import_contract(sess, numero_contrat, timeout=timeout)
+    id_port_tmp = 0
+    try:
+        proj = _quantalys_open_projection(sess, imported["id_port_origin"], timeout=timeout)
+        id_port_tmp = proj["id_port"]
+        return {
+            "id_port_origin": imported["id_port_origin"],
+            "id_contrat": imported["id_contrat"],
+            "contrat_name": proj["header"]["contrat_name"] or imported["nom_contrat"],
+            "contract_number": proj["header"]["contract_number"] or imported["numero_contrat_utilise"],
+            "contract_valuation": proj["header"]["contract_valuation"],
+            "lignes": proj["lignes"],
+        }
+    finally:
+        if id_port_tmp > 0:
+            _quantalys_delete_projected_portefeuille(sess, id_port_tmp)
+
+
+def _match_requested_fund_in_rows(fund_req: dict, rows: list[dict]) -> dict | None:
+    """
+    Apparie un support demandé (`{isin, nom, type}`) avec les lignes actuelles
+    de la composition Optimiz-Portfolio (ISIN exact, nom normalisé, ou fonds euro).
+    """
+    req_isin = str(fund_req.get("isin") or "").strip().upper()
+    req_nom = str(fund_req.get("nom") or "").strip()
+    req_type = str(fund_req.get("type") or "").strip()
+    req_nom_norm = _normalize_fund_label(req_nom)
+
+    if req_isin:
+        for row in rows:
+            if str(row.get("isin") or "").strip().upper() == req_isin:
+                return row
+
+    if req_nom_norm:
+        for row in rows:
+            if _normalize_fund_label(row.get("nom")) == req_nom_norm:
+                return row
+
+    is_euro = (
+        "euro" in _normalize_fund_label(req_type)
+        or "fonds euro" in req_nom_norm
+        or "actif general" in req_nom_norm
+        or req_isin in {"VIE00000CESR", "SUR000004095", "EFLEX0000001", "EURO0000FEFF"}
+    )
+    if is_euro:
+        euro_rows = [r for r in rows if str(r.get("type_produit") or "").upper() == "FONDS_EURO"]
+        if len(euro_rows) == 1:
+            return euro_rows[0]
+        if len(euro_rows) > 1 and req_nom_norm:
+            req_tokens = set(re.findall(r"[a-z0-9]+", req_nom_norm)) - {"fonds", "euro", "support", "en"}
+            best_row = None
+            best_score = -1
+            for er in euro_rows:
+                er_tokens = set(re.findall(r"[a-z0-9]+", _normalize_fund_label(er.get("nom"))))
+                score = len(req_tokens & er_tokens)
+                if score > best_score:
+                    best_score = score
+                    best_row = er
+            if best_row is not None:
+                return best_row
+    return None
+
+
+def _resolve_eligible_fund_for_contract(
+    sess: requests.Session,
+    fund_req: dict,
+    id_contrat: int,
+    timeout: int = 45,
+) -> dict:
+    """
+    Résout un support absent du contrat dans le référentiel Quantalys du contrat (`id_contrat`),
+    ou lève une `ValueError` explicite s'il n'est pas éligible.
+    """
+    req_isin = str(fund_req.get("isin") or "").strip().upper()
+    req_nom = str(fund_req.get("nom") or "").strip()
+
+    candidates: list[dict] = []
+    if req_isin:
+        candidates = _query_quantalys_recherche_data(
+            sess,
+            req_isin,
+            timeout=timeout,
+            id_contrat=id_contrat if id_contrat > 0 else None,
+            length=50,
+            open_to_buy_only=True,
+        )
+        for cand in candidates:
+            if str(cand.get("sCodeISIN") or "").strip().upper() == req_isin and cand.get("ID_Produit"):
+                return cand
+
+    if req_nom:
+        req_nom_norm = _normalize_fund_label(req_nom)
+        candidates = _query_quantalys_recherche_data(
+            sess,
+            req_nom,
+            timeout=timeout,
+            id_contrat=id_contrat if id_contrat > 0 else None,
+            length=50,
+            open_to_buy_only=True,
+        )
+        for cand in candidates:
+            if _normalize_fund_label(cand.get("sNom")) == req_nom_norm and cand.get("ID_Produit"):
+                return cand
+        for cand in candidates:
+            if req_nom_norm in _normalize_fund_label(cand.get("sNom")) and cand.get("ID_Produit"):
+                return cand
+
+    # Vérifier si le fonds existe hors bassin du contrat pour fournir un message précis
+    in_global_universe = False
+    if req_isin and id_contrat > 0:
+        global_cands = _query_quantalys_recherche_data(
+            sess,
+            req_isin,
+            timeout=timeout,
+            id_contrat=None,
+            length=20,
+            open_to_buy_only=False,
+        )
+        in_global_universe = any(
+            str(c.get("sCodeISIN") or "").strip().upper() == req_isin for c in global_cands
+        )
+
+    label = f"{req_nom} ({req_isin})".strip()
+    if in_global_universe:
+        raise ValueError(
+            f"Le support '{label}' existe dans Quantalys mais n'est pas éligible ou ouvert à "
+            "l'investissement sur ce contrat dans Optimiz-Portfolio."
+        )
+    raise ValueError(
+        f"Le support '{label}' est introuvable ou fermé à l'achat pour ce contrat dans Optimiz-Portfolio."
+    )
+
+
+def project_versement_complementaire_annexe(
+    username: str,
+    password: str,
+    numero_contrat: str,
+    titulaire: str,
+    montant_brut: float,
+    taux_frais: float,
+    repartition_fonds: list[dict],
+    cotitulaire: str = "",
+    cleanup_projection: bool = True,
+    progress_callback=None,
+    timeout: int = 90,
+) -> dict:
+    """
+    Automatise le workflow complet d'un versement complémentaire sur Quantalys Optimiz-Portfolio :
+    1. Authentification CAS Prodemial / Quantalys.
+    2. Remontée de l'allocation du contrat via `/Stellium/ContratImport/Import`.
+    3. Ouverture de la projection (`VersementComplementaire`).
+    4. Appariement des supports cibles et ajout des nouveaux supports éligibles.
+    5. Enregistrement des montants, droits d'entrée et poids cibles, puis validation d'éligibilité.
+    6. Génération et téléchargement du PDF « Annexe à la fiche conseil ».
+    """
+    def _notify(step: int, total_steps: int, message: str) -> None:
+        if progress_callback:
+            progress_callback(step, total_steps, message)
+
+    clean_titulaire = str(titulaire or "").strip()
+    if not clean_titulaire:
+        raise ValueError("Le nom du titulaire est obligatoire pour l'annexe à la fiche conseil.")
+
+    gross = round(float(montant_brut), 2)
+    fee_rate = round(float(taux_frais), 4)
+    if gross <= 0:
+        raise ValueError("Le montant brut du versement doit être strictement positif.")
+    if fee_rate < 0 or fee_rate >= 100:
+        raise ValueError("Le taux de frais d'entrée doit être compris entre 0 et 100 %.")
+
+    active_alloc = [
+        {
+            "isin": str(f.get("isin") or "").strip().upper(),
+            "nom": str(f.get("nom") or "").strip(),
+            "type": str(f.get("type") or "").strip(),
+            "pourcentage": float(f.get("pourcentage") or 0.0),
+        }
+        for f in (repartition_fonds or [])
+        if float(f.get("pourcentage") or 0.0) > 0
+    ]
+    if not active_alloc:
+        raise ValueError("Aucun support avec un pourcentage supérieur à 0 % n'a été renseigné.")
+
+    total_pct = sum(f["pourcentage"] for f in active_alloc)
+    if abs(total_pct - 100.0) > 0.05:
+        raise ValueError(
+            f"La somme des pourcentages de versement doit être égale à 100 % (actuellement {total_pct:.2f} %)."
+        )
+
+    # Normalisation exacte des poids d'investissement pour éviter tout écart d'arrondi
+    raw_weights = [f["pourcentage"] / total_pct for f in active_alloc]
+    rounded_weights = [round(w, 6) for w in raw_weights]
+    diff_w = round(1.0 - sum(rounded_weights), 6)
+    if diff_w != 0.0:
+        max_idx = max(range(len(rounded_weights)), key=lambda i: rounded_weights[i])
+        rounded_weights[max_idx] = round(rounded_weights[max_idx] + diff_w, 6)
+    for f, w in zip(active_alloc, rounded_weights):
+        f["weight_invest"] = w
+
+    total_steps = 6
+    _notify(1, total_steps, "Authentification CAS sur Quantalys Optimiz-Portfolio...")
+    sess = authenticate_quantalys(username, password, timeout=timeout)
+
+    _notify(2, total_steps, f"Remontée du contrat {numero_contrat} depuis Proxeema...")
+    imported = _quantalys_import_contract(sess, numero_contrat, timeout=timeout)
+    id_port_origin = imported["id_port_origin"]
+    id_contrat = imported["id_contrat"]
+
+    id_port = 0
+    try:
+        _notify(3, total_steps, "Ouverture de la projection d'opération sur Optimiz-Portfolio...")
+        proj = _quantalys_open_projection(sess, id_port_origin, timeout=timeout)
+        id_port = proj["id_port"]
+        proj_referer = proj["proj_referer"]
+        header_info = proj["header"]
+        compo_rows = proj["lignes"]
+        contrat_name = header_info["contrat_name"] or imported["nom_contrat"]
+        contract_number = header_info["contract_number"] or imported["numero_contrat_utilise"]
+        contract_valuation = header_info["contract_valuation"] or round(
+            sum(r["montant_actuel"] for r in compo_rows), 2
+        )
+
+        _notify(4, total_steps, "Appariement et ajout des supports cibles du versement...")
+        to_add_products: list[dict] = []
+        pending_requests: list[dict] = []
+        matched_weights_by_pid: dict[int, float] = {}
+
+        for fund_req in active_alloc:
+            matched_row = _match_requested_fund_in_rows(fund_req, compo_rows)
+            if matched_row is not None:
+                if matched_row.get("fonds_ferme"):
+                    raise ValueError(
+                        f"Le support '{matched_row['nom']}' ({matched_row['isin']}) est indiqué comme "
+                        "fermé sur ce contrat dans Optimiz-Portfolio."
+                    )
+                pid = matched_row["id_produit"]
+                matched_weights_by_pid[pid] = round(
+                    matched_weights_by_pid.get(pid, 0.0) + fund_req["weight_invest"],
+                    6,
+                )
+            else:
+                q_cand = _resolve_eligible_fund_for_contract(sess, fund_req, id_contrat, timeout=timeout)
+                pid = int(q_cand["ID_Produit"])
+                existing_added = any(p["ID_Produit"] == pid for p in to_add_products)
+                if not existing_added:
+                    to_add_products.append(
+                        {
+                            "ID_Produit": pid,
+                            "cTypeFinancialItem": int(q_cand.get("cTypeFinancialItem") or 1),
+                            "cClasseFinancialItem": int(q_cand.get("cClasseFinancialItem") or 0),
+                            "nModeCalcul": 0,
+                        }
+                    )
+                pending_requests.append({**fund_req, "resolved_id_produit": pid})
+
+        if to_add_products:
+            r_add = sess.post(
+                f"{QUANTALYS_BASE_URL}/Portefeuille/AddProduits",
+                json={"id": id_port, "lstProduits": to_add_products},
+                headers={
+                    "X-Requested-With": "XMLHttpRequest",
+                    "Content-Type": "application/json; charset=UTF-8",
+                    "Referer": proj_referer,
+                },
+                timeout=timeout,
+            )
+            r_add.raise_for_status()
+
+            r_comp2 = sess.post(
+                f"{QUANTALYS_BASE_URL}/Stellium/Projection/GetComposition",
+                json={
+                    "Id_Port": id_port,
+                    "Id_PortOrigin": id_port_origin,
+                    "ProjectionIdentity": {
+                        "ContractValuation": contract_valuation,
+                        "OperationAmount": 0,
+                        "TotalDinvest": 0,
+                        "TotalInvest": 0,
+                        "TotalSituationCible": 0,
+                        "NatureOperation": "VersementComplementaire",
+                        "Fees": 0,
+                    },
+                },
+                headers={
+                    "X-Requested-With": "XMLHttpRequest",
+                    "Content-Type": "application/json; charset=UTF-8",
+                    "Referer": proj_referer,
+                },
+                timeout=timeout,
+            )
+            r_comp2.raise_for_status()
+            compo_rows = _parse_projection_composition_html(r_comp2.text)
+
+            for req in pending_requests:
+                pid = req["resolved_id_produit"]
+                row = next((r for r in compo_rows if r["id_produit"] == pid), None)
+                if row is None:
+                    raise RuntimeError(
+                        f"Le support '{req['nom']}' ({req['isin']}) a été ajouté mais n'apparaît pas "
+                        "dans la composition projetée."
+                    )
+                if row.get("fonds_ferme"):
+                    raise ValueError(
+                        f"Le support '{row['nom']}' ({row['isin']}) est fermé sur ce contrat dans Optimiz-Portfolio."
+                    )
+                matched_weights_by_pid[pid] = round(
+                    matched_weights_by_pid.get(pid, 0.0) + req["weight_invest"],
+                    6,
+                )
+
+        if not compo_rows:
+            raise RuntimeError("Aucune ligne de portefeuille disponible après l'ouverture de la projection.")
+
+        _notify(5, total_steps, "Calcul et sauvegarde de la projection sur Optimiz-Portfolio...")
+        amount_net = round(gross * (1.0 - fee_rate / 100.0), 2)
+        fee_amount = round(gross - amount_net, 2)
+        total_actual = round(sum(r["montant_actuel"] for r in compo_rows), 2)
+        if total_actual <= 0:
+            total_actual = contract_valuation
+        total_cible = round(total_actual + amount_net, 2)
+
+        # Préparer les montants investis et cibles par ligne
+        calc_rows: list[dict] = []
+        raw_amt_invs: list[float] = []
+        for row in compo_rows:
+            w_inv = matched_weights_by_pid.get(row["id_produit"], 0.0)
+            amt_inv = round(w_inv * amount_net, 2)
+            raw_amt_invs.append(amt_inv)
+            calc_rows.append({**row, "w_inv": w_inv, "amt_inv": amt_inv})
+
+        # Réconcilier le centime d'arrondi sur montant investi afin que sum(amt_inv) == amount_net
+        diff_inv = round(amount_net - sum(r["amt_inv"] for r in calc_rows), 2)
+        if diff_inv != 0.0:
+            invested_indices = [i for i, r in enumerate(calc_rows) if r["w_inv"] > 0]
+            if invested_indices:
+                idx_max_inv = max(invested_indices, key=lambda i: calc_rows[i]["w_inv"])
+                calc_rows[idx_max_inv]["amt_inv"] = round(calc_rows[idx_max_inv]["amt_inv"] + diff_inv, 2)
+
+        for r in calc_rows:
+            r["amt_cible"] = round(r["montant_actuel"] + r["amt_inv"], 2)
+            r["w_cible"] = round(r["amt_cible"] / total_cible, 6) if total_cible > 0 else 0.0
+
+        # Ajuster le poids cible résiduel sur la plus grosse ligne pour garantir sum(nPoids) == 1.0
+        diff_wc = round(1.0 - sum(r["w_cible"] for r in calc_rows), 6)
+        if diff_wc != 0.0 and calc_rows:
+            idx_max_cible = max(range(len(calc_rows)), key=lambda i: calc_rows[i]["amt_cible"])
+            calc_rows[idx_max_cible]["w_cible"] = round(calc_rows[idx_max_cible]["w_cible"] + diff_wc, 6)
+
+        json_headers = {
+            "X-Requested-With": "XMLHttpRequest",
+            "Content-Type": "application/json; charset=UTF-8",
+            "Referer": proj_referer,
+        }
+
+        r_id = sess.post(
+            f"{QUANTALYS_BASE_URL}/Stellium/Projection/SaveProjectionIdentity",
+            json={
+                "PortId": id_port,
+                "ContratName": contrat_name,
+                "ContractNumber": contract_number,
+                "NatureOperation": "VersementComplementaire",
+                "ContractValuation": total_actual,
+                "OperationAmount": gross,
+                "AmountNet": amount_net,
+                "Fees": fee_rate,
+            },
+            headers=json_headers,
+            timeout=timeout,
+        )
+        r_id.raise_for_status()
+
+        list_produits = [
+            {
+                "cProduit": {
+                    "cProduitIdentifier": {
+                        "ID_Produit": r["id_produit"],
+                        "cTypeFinancialItem": r["type_produit"],
+                        "cClasseFinancialItem": r["classe_produit"],
+                    },
+                    "sNom": "",
+                    "sCodeISIN": "",
+                    "sCurrency": "",
+                    "nNbEtoile": 0,
+                    "nSRRI": 0,
+                    "cGroupeCat": 0,
+                },
+                "nPoids": r["w_cible"],
+                "nMontant": r["amt_cible"],
+            }
+            for r in calc_rows
+        ]
+        r_upd = sess.post(
+            f"{QUANTALYS_BASE_URL}/Portefeuille/UpdateProduitMontantAndPoids",
+            json={"idPort": id_port, "listProduits": list_produits},
+            headers=json_headers,
+            timeout=timeout,
+        )
+        r_upd.raise_for_status()
+
+        port_compos = [
+            {
+                "PortId": id_port,
+                "PortPoidsCompoElementId": r["compo_id"],
+                "WeightDivest": 0,
+                "AmountToDivest": 0,
+                "WeightInvest": r["w_inv"],
+                "AmountToInvest": r["amt_inv"],
+            }
+            for r in calc_rows
+        ]
+        r_save = sess.post(
+            f"{QUANTALYS_BASE_URL}/Stellium/Projection/SaveProjectionComposition",
+            json={"portCompos": port_compos},
+            headers=json_headers,
+            timeout=timeout,
+        )
+        r_save.raise_for_status()
+
+        # Charger la comparaison et valider l'éligibilité
+        comparaison_url = (
+            f"{QUANTALYS_BASE_URL}/Stellium/ComparaisonProjection/Index"
+            f"?Id_Port={id_port}&Id_PortOrigin={id_port_origin}"
+        )
+        r_val = sess.get(
+            f"{QUANTALYS_BASE_URL}/Stellium/Allocation/isPortefeuilleValid",
+            params={"idport": id_port},
+            headers={"X-Requested-With": "XMLHttpRequest", "Referer": comparaison_url},
+            timeout=timeout,
+        )
+        r_val.raise_for_status()
+        is_valid = True
+        try:
+            is_valid = bool(r_val.json())
+        except Exception:
+            is_valid = r_val.text.strip().lower() != "false"
+        if not is_valid:
+            raise ValueError(
+                "Optimiz-Portfolio signale que l'allocation projetée contient un ou plusieurs fonds "
+                "non éligibles à ce contrat ; l'annexe à la fiche conseil ne peut pas être générée."
+            )
+
+        _notify(6, total_steps, "Génération et téléchargement du PDF « Annexe à la fiche conseil »...")
+        r_annexe = sess.post(
+            f"{QUANTALYS_BASE_URL}/Stellium/Allocation/DownloadPDFAnnexeFicheConseil",
+            json={
+                "Id_Port": id_port,
+                "Id_PortOrigin": id_port_origin,
+                "idContrat": id_contrat,
+                "NumeroContratClient": contract_number,
+                "NomContrat": contrat_name,
+                "NatureOperationProjection": "VersementComplementaire",
+                "MontantBrut": gross,
+                "DroitEntree": fee_rate,
+                "Titulaire": clean_titulaire,
+                "Cotitulaire": str(cotitulaire or "").strip(),
+                "IsProjection": True,
+            },
+            headers={**json_headers, "Referer": comparaison_url},
+            timeout=timeout,
+        )
+        r_annexe.raise_for_status()
+        s_file_path = str(r_annexe.text or "").strip().strip('"')
+        if not s_file_path or s_file_path.startswith("<"):
+            raise RuntimeError(
+                f"Échec de la génération du PDF Annexe à la fiche conseil : {r_annexe.text[:300]}"
+            )
+
+        r_pdf = sess.get(
+            f"{QUANTALYS_BASE_URL}/Common/DownloadPDF/getCreatedPdf",
+            params={"sFilePath": s_file_path},
+            headers={"Referer": comparaison_url},
+            timeout=timeout,
+        )
+        r_pdf.raise_for_status()
+        pdf_bytes = r_pdf.content
+        if not pdf_bytes.startswith(b"%PDF"):
+            raise RuntimeError(
+                "Le fichier téléchargé depuis Quantalys n'est pas un PDF valide."
+            )
+
+        cd = r_pdf.headers.get("Content-Disposition", "")
+        m_fn = re.search(r'filename="?([^";]+)"?', cd, re.I)
+        if m_fn:
+            filename = m_fn.group(1).strip()
+        else:
+            safe_num = re.sub(r"[^A-Za-z0-9_-]+", "_", contract_number)
+            safe_tit = re.sub(r"[^A-Za-z0-9_-]+", "_", clean_titulaire)
+            filename = f"Annexe_Fiche_Conseil_{safe_num}_{safe_tit}.pdf"
+
+        composition_cible = [
+            {
+                "Support": r["nom"],
+                "Code ISIN": r["isin"],
+                "Catégorie": r["categorie"],
+                "SRI": r["sri"],
+                "Encours avant (€)": round(r["montant_actuel"], 2),
+                "Poids avant (%)": round((r["montant_actuel"] / total_actual * 100.0) if total_actual > 0 else 0.0, 2),
+                "Versement (%)": round(r["w_inv"] * 100.0, 2),
+                "Versement net (€)": round(r["amt_inv"], 2),
+                "Encours après (€)": round(r["amt_cible"], 2),
+                "Poids après (%)": round(r["w_cible"] * 100.0, 2),
+            }
+            for r in calc_rows
+        ]
+
+        return {
+            "pdf_bytes": pdf_bytes,
+            "filename": filename,
+            "id_port": id_port,
+            "id_port_origin": id_port_origin,
+            "id_contrat": id_contrat,
+            "contrat_name": contrat_name,
+            "contract_number": contract_number,
+            "contract_valuation": total_actual,
+            "projected_valuation": total_cible,
+            "montant_brut": gross,
+            "taux_frais": fee_rate,
+            "montant_frais": fee_amount,
+            "montant_net": amount_net,
+            "titulaire": clean_titulaire,
+            "cotitulaire": str(cotitulaire or "").strip(),
+            "composition_cible": composition_cible,
+            "comparaison_url": comparaison_url,
+            "cleaned_up": cleanup_projection,
+        }
+    finally:
+        if cleanup_projection and id_port > 0:
+            _quantalys_delete_projected_portefeuille(sess, id_port)
+
+
+# =============================================================================
+# Suravenir Oriadys — Préparation et mise en attente d'un versement complémentaire
+# =============================================================================
+
+
+class OriadysApiError(RuntimeError):
+    """Erreur Oriadys enrichie d'un contexte technique masqué (`debug_info`)."""
+
+    def __init__(self, message: str, debug_info: dict | None = None):
+        super().__init__(message)
+        self.debug_info = debug_info or {}
+
+
+def _mask_oriadys_debug_payload(payload):
+    """Retourne une copie du payload Oriadys avec `numeroBban` et `document` masqués."""
+    if payload is None:
+        return None
+    if isinstance(payload, dict):
+        masked: dict = {}
+        for k, v in payload.items():
+            if k == "numeroBban" and isinstance(v, str):
+                masked[k] = "***MASKED***"
+            elif k == "document" and isinstance(v, str):
+                masked[k] = f"***BASE64({len(v)} chars)***"
+            else:
+                masked[k] = _mask_oriadys_debug_payload(v)
+        return masked
+    if isinstance(payload, list):
+        return [_mask_oriadys_debug_payload(item) for item in payload]
+    return payload
+
+
+def _oriadys_json_number(value: float) -> int | float:
+    """Convertit un flottant entier exact (ex: 1000.0, 100.0) en `int` pour le JSON."""
+    num = float(value)
+    return int(num) if num.is_integer() else num
+
+
+def _raise_oriadys_http_error(
+    resp: requests.Response,
+    step_name: str,
+    request_payload: dict | None = None,
+) -> None:
+    """Lève une `OriadysApiError` détaillée en français si Oriadys renvoie un code HTTP >= 400."""
+    if resp.status_code < 400:
+        return
+    detail = ""
+    try:
+        err_json = resp.json()
+        if isinstance(err_json, dict):
+            parts = []
+            for key in ("title", "detail", "message", "error", "error_description", "code", "status"):
+                val = err_json.get(key)
+                if val is not None and val != "":
+                    parts.append(str(val))
+            for m in (err_json.get("listeMessage") or []):
+                if isinstance(m, dict) and m.get("libelleMessage"):
+                    parts.append(str(m["libelleMessage"]))
+            detail = " | ".join(dict.fromkeys(parts))
+    except Exception:
+        pass
+    raw_text = (resp.text or "").strip()[:2000]
+    if not detail:
+        detail = raw_text[:600]
+    elif detail.strip().lower() == "internal server error" and raw_text and raw_text.strip().lower() != "internal server error":
+        detail = f"{detail} | {raw_text[:600]}"
+
+    safe_resp_headers = {
+        h: resp.headers.get(h)
+        for h in ("content-type", "date", "x-request-id", "x-correlation-id", "x-trace-id")
+        if resp.headers.get(h)
+    }
+    debug_info = {
+        "step": step_name,
+        "status_code": resp.status_code,
+        "url": str(getattr(resp, "url", "") or ""),
+        "response_headers": safe_resp_headers,
+        "response_body": raw_text,
+        "request_payload_masked": _mask_oriadys_debug_payload(request_payload),
+    }
+    raise OriadysApiError(
+        f"Erreur Oriadys ({step_name}, HTTP {resp.status_code}) : {detail}",
+        debug_info=debug_info,
+    )
+
+
+def _oriadys_payment_headers(ctx: dict, extra: dict | None = None) -> dict:
+    """Construit les en-têtes HTTP standards pour les appels REST du portlet paiement Oriadys."""
+    portal_url = str(ctx.get("portal_url") or ORIADYS_BASE_URL).rstrip("/")
+    headers = {
+        "Authorization": f"Bearer {ctx['access_token']}",
+        "Accept": "application/json, text/plain, */*",
+        "Content-Type": "application/json",
+        "Origin": portal_url,
+        "Referer": ORIADYS_CLIENTS_CONTRATS_URL,
+        "GROUP_ID": str(ctx["group_id"]),
+        "PAGE_LAYOUT_ID": str(ctx["plid"]),
+    }
+    if extra:
+        headers.update(extra)
+    return headers
+
+
+def _oriadys_fetch_contract_meta(ctx: dict, contract_reference: str, timeout: int = 30) -> dict:
+    """Récupère les métadonnées Oriadys du contrat (`externalPersonId`, `productCode`, `productLabel`)."""
+    ref_clean = str(contract_reference or "").strip()
+    if not ref_clean:
+        raise ValueError("La référence du contrat Suravenir est requise.")
+    ref_enc = urllib.parse.quote(ref_clean, safe="")
+    url = f"{ctx['portal_url']}/o/arkea-rest-endpoint-contract-life/v1.0/contract-details/{ref_enc}"
+    params = {"partnerCode": str(ctx["partner_code"]), "applicationId": str(ctx.get("application_id") or "PV")}
+    resp = ctx["session"].get(
+        url,
+        headers=_oriadys_payment_headers(ctx),
+        params=params,
+        timeout=timeout,
+    )
+    if resp.status_code in (401, 403) and ctx.get("username") and ctx.get("password"):
+        cache_key = ctx.get("_cache_key")
+        if cache_key:
+            _ORIADYS_PAYMENT_CTX_CACHE.pop(cache_key, None)
+        refreshed = authenticate_oriadys_payment(
+            ctx["username"],
+            ctx["password"],
+            timeout=timeout,
+            force_refresh=True,
+        )
+        ctx.update(refreshed)
+        url = f"{ctx['portal_url']}/o/arkea-rest-endpoint-contract-life/v1.0/contract-details/{ref_enc}"
+        resp = ctx["session"].get(
+            url,
+            headers=_oriadys_payment_headers(ctx),
+            params=params,
+            timeout=timeout,
+        )
+    _raise_oriadys_http_error(resp, "contract-details")
+    data = resp.json() or {}
+    participants = data.get("contractParticipants") or []
+    ext_pid = ""
+    for part in participants:
+        if part.get("externalPersonId"):
+            ext_pid = str(part["externalPersonId"]).strip()
+            break
+    if not ext_pid:
+        raise RuntimeError(
+            f"Impossible d'identifier le souscripteur (`externalPersonId`) pour le contrat Suravenir '{ref_clean}'."
+        )
+    product = data.get("product") or {}
+    return {
+        "contract_reference": ref_clean,
+        "external_person_id": ext_pid,
+        "product_code": str(product.get("productCode") or "").strip(),
+        "product_label": str(product.get("productLabel") or "").strip(),
+        "bipoche": bool(product.get("bipocheManagementIndicator")),
+    }
+
+
+def _oriadys_fetch_ve_settings_and_date(
+    ctx: dict,
+    contract_meta: dict,
+    timeout: int = 30,
+) -> tuple[dict, dict, str, str, str]:
+    """
+    Appelle `settings-exceptional-payment` puis `calculate-effect-date-exceptional-payment`
+    et retourne `(settings_json, signature_sead_mode_p, date_operation, date_depot_fonds, date_effet)`.
+    """
+    portal_url = ctx["portal_url"]
+    headers = _oriadys_payment_headers(ctx)
+    base_ids = {
+        "identifiantPersonneExterne": contract_meta["external_person_id"],
+        "referenceContrat": contract_meta["contract_reference"],
+        "codePartenaire": str(ctx["partner_code"]),
+        "applicationId": str(ctx.get("application_id") or "PV"),
+    }
+
+    r_set = ctx["session"].post(
+        f"{portal_url}/o/arkea-rest-endpoint-payment-life/v1.0/settings-exceptional-payment",
+        headers=headers,
+        json=base_ids,
+        timeout=timeout,
+    )
+    _raise_oriadys_http_error(r_set, "settings-exceptional-payment")
+    settings_json = r_set.json() or {}
+    pve = settings_json.get("parametrageVE") or {}
+    if not pve:
+        msgs = [
+            m.get("libelleMessage")
+            for m in (settings_json.get("listeMessage") or [])
+            if m.get("libelleMessage")
+        ]
+        detail = " ; ".join(msgs) if msgs else "aucun paramétrage retourné"
+        raise ValueError(f"Paramétrage de versement exceptionnel indisponible sur Suravenir : {detail}")
+
+    err_msgs = [
+        m.get("libelleMessage")
+        for m in (settings_json.get("listeMessage") or [])
+        if str(m.get("niveauMessage") or "").upper() == "ERREUR" and m.get("libelleMessage")
+    ]
+    if err_msgs:
+        raise ValueError("Blocage Suravenir sur ce contrat : " + " ; ".join(err_msgs))
+
+    today_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT00:00:00.000Z")
+    date_op = str((settings_json.get("parametrageDateOperation") or {}).get("dateMinimum") or today_iso)
+    date_depot = str((settings_json.get("parametrageDepotFonds") or {}).get("dateMinimum") or today_iso)
+
+    sig_sead = next(
+        (x for x in (pve.get("listeTypeSignature") or []) if x.get("typeSignature") == "ELECTRONIQUE_A_DISTANCE"),
+        None,
+    )
+    if not sig_sead:
+        raise ValueError(
+            "La signature électronique à distance (SEAD) n'est pas autorisée pour ce contrat Suravenir."
+        )
+    mode_p = next(
+        (m for m in (sig_sead.get("listeModeReglement") or []) if m.get("codeModeReglement") == "P"),
+        None,
+    )
+    if not mode_p:
+        raise ValueError(
+            "Le règlement par prélèvement en signature électronique à distance n'est pas disponible sur ce contrat."
+        )
+
+    r_dt = ctx["session"].post(
+        f"{portal_url}/o/arkea-rest-endpoint-payment-life/v1.0/calculate-effect-date-exceptional-payment",
+        headers=headers,
+        json={
+            **base_ids,
+            "codeModeReglement": "P",
+            "dateDepotFonds": date_depot,
+            "typeVersement": "NORMAL",
+        },
+        timeout=timeout,
+    )
+    _raise_oriadys_http_error(r_dt, "calculate-effect-date-exceptional-payment")
+    date_effet = str((r_dt.json() or {}).get("dateEffet") or date_depot)
+    return settings_json, mode_p, date_op, date_depot, date_effet
+
+
+def _match_fund_in_oriadys_supports(fund_req: dict, oriadys_supports: list[dict]) -> dict | None:
+    """
+    Apparie un support demandé (`{isin, nom, type}`) avec un élément de `listeSupport`
+    retourné par `list-supports-exceptional-payment` sur Oriadys Suravenir.
+    """
+    req_isin = str(fund_req.get("isin") or "").strip().upper()
+    req_nom = str(fund_req.get("nom") or "").strip()
+    req_type = str(fund_req.get("type") or "").strip()
+    req_nom_norm = _normalize_fund_label(req_nom)
+
+    if req_isin:
+        for sup in oriadys_supports:
+            if str(sup.get("codeISIN") or "").strip().upper() == req_isin:
+                return sup
+
+    if req_nom_norm:
+        for sup in oriadys_supports:
+            if _normalize_fund_label(sup.get("libelleSupport")) == req_nom_norm:
+                return sup
+
+    is_euro = (
+        "euro" in _normalize_fund_label(req_type)
+        or "fonds euro" in req_nom_norm
+        or "actif general" in req_nom_norm
+        or req_isin in {"QUA000001322", "VIE00000CESR", "SUR000004095"}
+    )
+    if is_euro:
+        euro_sups = [
+            sup
+            for sup in oriadys_supports
+            if str((sup.get("categorieSupport") or {}).get("codeCategorie") or "").strip().upper() == "FF"
+        ]
+        if len(euro_sups) == 1:
+            return euro_sups[0]
+        if len(euro_sups) > 1 and req_nom_norm:
+            req_tokens = set(re.findall(r"[a-z0-9]+", req_nom_norm)) - {"fonds", "euro", "support", "en"}
+            best_sup = None
+            best_score = -1
+            for es in euro_sups:
+                es_tokens = set(re.findall(r"[a-z0-9]+", _normalize_fund_label(es.get("libelleSupport"))))
+                score = len(req_tokens & es_tokens)
+                if score > best_score:
+                    best_score = score
+                    best_sup = es
+            if best_sup is not None:
+                return best_sup
+    return None
+
+
+def _oriadys_upload_sead_attachment(
+    ctx: dict,
+    contract_meta: dict,
+    montant_brut: float,
+    filename: str,
+    file_bytes: bytes,
+    piece_type: str = "DIVERS",
+    rang: int = 30,
+    exchange_id: str | None = None,
+    timeout: int = 60,
+) -> str:
+    """
+    Envoie une pièce justificative PDF sur l'endpoint transaction-life Oriadys SEAD
+    et retourne l'`exchangeId` à associer au versement sauvegardé.
+    """
+    clean_name = Path(str(filename or "justificatif.pdf")).name
+    ext = clean_name.rsplit(".", 1)[-1].lower() if "." in clean_name else "pdf"
+    encoded_doc = base64.b64encode(file_bytes).decode("ascii")
+    payload = {
+        "rang": str(int(rang)),
+        "referenceContrat": contract_meta["contract_reference"],
+        "codeProduit": contract_meta["product_code"],
+        "codeModeReglement": "P",
+        "codeTypeTransaction": "VE",
+        "montantBrut": round(float(montant_brut), 2),
+        "pieceJustificative": {
+            "libelle": clean_name,
+            "identifiantPiece": piece_type,
+            "codePartenaire": str(ctx["partner_code"]),
+            "identifiantPersonneExterne": contract_meta["external_person_id"],
+            "rubrique": "JUSTIFICATIF_VE",
+            "pieceComplementaire": False,
+            "typeMime": "application/pdf" if ext == "pdf" else "application/octet-stream",
+            "extension": ext,
+            "document": encoded_doc,
+            "nombreMinDocuments": 1,
+            "nombreMaxDocuments": 1,
+        },
+    }
+    if exchange_id:
+        payload["exchangeId"] = exchange_id
+
+    headers = _oriadys_payment_headers(
+        ctx,
+        extra={
+            "MEDIATION_DOMAIN": "VERSEMENT EXCEPTIONNEL",
+            "APPLICATION_ID": str(ctx.get("application_id") or "PV"),
+            "PARTNER_CODE": str(ctx["partner_code"]),
+        },
+    )
+    resp = ctx["session"].post(
+        f"{ctx['portal_url']}/o/arkea-rest-endpoint-transaction-life/v1.0/upload-document",
+        headers=headers,
+        json=payload,
+        timeout=timeout,
+    )
+    _raise_oriadys_http_error(resp, "upload-document")
+    data = resp.json() or {}
+    new_exchange_id = str(data.get("exchangeId") or "").strip()
+    if not new_exchange_id:
+        raise RuntimeError(f"Oriadys n'a pas retourné d'identifiant d'échange après l'upload de '{clean_name}'.")
+    return new_exchange_id
+
+
+def _oriadys_is_per_deductible_allowed(pve: dict) -> bool:
+    """
+    Détermine si un contrat Suravenir permet la saisie de déductibilité PER,
+    conformément au getter `IS_DEDUCTIBLE_PER` d'Oriadys (`cadreFiscal == "PERIN"`,
+    `isDeductiblePER !== false`, et présence de `listeRegimeFiscalPER`).
+    """
+    cadre = str(pve.get("cadreFiscal") or "").strip().upper()
+    if cadre != "PERIN":
+        return False
+    if pve.get("isDeductiblePER") is False:
+        return False
+    return bool(pve.get("listeRegimeFiscalPER"))
+
+
+def _oriadys_resolve_investor_profile_code(
+    ctx: dict,
+    contract_meta: dict,
+    settings_json: dict,
+    timeout: int = 20,
+) -> str:
+    """
+    Résout `codeProfilInvestisseur` requis dans `versement.conseilInvestissement` :
+    1. Profil renseigné sur le contrat (`settings_json["profilInvestisseurContrat"]`).
+    2. Sinon profil actif du souscripteur via `/o/arkea-rest-endpoint-person/v1.0/person2`.
+    3. Sinon `"9998"` (code par défaut utilisé par le frontend Oriadys).
+    """
+    contract_prof = settings_json.get("profilInvestisseurContrat")
+    if isinstance(contract_prof, dict):
+        label = str(contract_prof.get("libelleProfilInvestisseur") or "").strip()
+        code = str(contract_prof.get("codeProfilInvestisseur") or "").strip()
+        if label and code:
+            return code
+
+    try:
+        app_id = str(ctx.get("application_id") or "PV")
+        headers = _oriadys_payment_headers(ctx, extra={"APPLICATION_ID": app_id})
+        resp = ctx["session"].get(
+            f"{ctx['portal_url']}/o/arkea-rest-endpoint-person/v1.0/person2",
+            headers=headers,
+            params={
+                "partnerCode": str(ctx["partner_code"]),
+                "externalPersonId": contract_meta["external_person_id"],
+                "applicationId": app_id,
+                "actorNumber": 0,
+                "synchronizationType": "CLIENT",
+            },
+            timeout=timeout,
+        )
+        if resp.status_code < 400:
+            person_data = (resp.json() or {}).get("person") or {}
+            active_prof = person_data.get("activeInvestorProfile") or {}
+            prof_code = str(active_prof.get("code") or "").strip()
+            prof_label = str(active_prof.get("label") or "").strip()
+            if prof_code and (prof_label or prof_code != "9998"):
+                return prof_code
+    except Exception:
+        pass
+
+    return "9998"
+
+
+def fetch_suravenir_ve_context(
+    username: str,
+    password: str,
+    contract_reference: str,
+    timeout: int = 45,
+) -> dict:
+    """
+    Charge en lecture seule les paramètres de versement exceptionnel Suravenir
+    (IBANs enregistrés, motifs, taux de frais min/max, montant minimum, cadre fiscal, date d'effet).
+    """
+    ctx = authenticate_oriadys_payment(username, password, timeout=timeout)
+    contract_meta = _oriadys_fetch_contract_meta(ctx, contract_reference, timeout=timeout)
+    settings_json, mode_p, date_op, date_depot, date_effet = _oriadys_fetch_ve_settings_and_date(
+        ctx, contract_meta, timeout=timeout
+    )
+    pve = settings_json.get("parametrageVE") or {}
+    liste_taux = pve.get("listeTauxFrais") or []
+    taux_min = min((float(t.get("tauxMinimum", 0.0)) for t in liste_taux), default=0.0)
+    taux_max = max((float(t.get("tauxStandard", 5.0)) for t in liste_taux), default=5.0)
+    liste_motifs = (pve.get("motifVersement") or {}).get("listeMotifVersement") or []
+
+    return {
+        "contract_reference": contract_meta["contract_reference"],
+        "external_person_id": contract_meta["external_person_id"],
+        "product_code": contract_meta["product_code"],
+        "product_label": contract_meta["product_label"],
+        "cadre_fiscal": str(pve.get("cadreFiscal") or "").strip(),
+        "deductible_per": _oriadys_is_per_deductible_allowed(pve),
+        "liste_regime_fiscal_per": pve.get("listeRegimeFiscalPER") or [],
+        "montant_brut_minimum": float(pve.get("montantBrutMinimum") or 0.0),
+        "taux_frais_min": taux_min,
+        "taux_frais_max": taux_max,
+        "date_operation": date_op,
+        "date_depot_fonds": date_depot,
+        "date_effet": date_effet,
+        "liste_iban": mode_p.get("listeIban") or [],
+        "liste_motifs": liste_motifs,
+        "messages": [
+            m.get("libelleMessage")
+            for m in (settings_json.get("listeMessage") or [])
+            if m.get("libelleMessage")
+        ],
+    }
+
+
+def prepare_and_save_suravenir_versement_draft(
+    username: str,
+    password: str,
+    contract_reference: str,
+    montant_brut: float,
+    taux_frais: float,
+    repartition_fonds: list[dict],
+    code_motif_versement: str = "22",
+    iban_id: str | None = None,
+    per_deductible: bool | None = None,
+    per_code_regime_fiscal: str | None = None,
+    attachments: list[dict] | None = None,
+    dry_run: bool = False,
+    progress_callback=None,
+    timeout: int = 60,
+) -> dict:
+    """
+    Prépare et contrôle un versement complémentaire sur l'extranet Suravenir (Oriadys),
+    puis le sauvegarde EN ATTENTE (`typeEnregistrement="MISE_EN_ATTENTE"`) sans jamais
+    l'envoyer au client (aucun mail/SMS déclenché).
+    Lorsque `dry_run=True`, exécute uniquement jusqu'au contrôle serveur (`control-entry-ve`).
+    """
+    def _notify(step: int, total: int, message: str) -> None:
+        if progress_callback:
+            progress_callback(step, total, message)
+
+    gross = round(float(montant_brut), 2)
+    fee_rate = round(float(taux_frais), 2)
+    if gross <= 0:
+        raise ValueError("Le montant brut du versement doit être strictement positif.")
+    if fee_rate < 0 or fee_rate >= 100:
+        raise ValueError("Le taux de frais d'entrée doit être compris entre 0 et 100 %.")
+
+    active_alloc = [
+        {
+            "isin": str(f.get("isin") or "").strip().upper(),
+            "nom": str(f.get("nom") or "").strip(),
+            "type": str(f.get("type") or "").strip(),
+            "pourcentage": round(float(f.get("pourcentage") or 0.0), 2),
+        }
+        for f in (repartition_fonds or [])
+        if float(f.get("pourcentage") or 0.0) > 0
+    ]
+    if not active_alloc:
+        raise ValueError("Aucun support avec un pourcentage supérieur à 0 % n'a été fourni.")
+
+    total_pct = sum(f["pourcentage"] for f in active_alloc)
+    if abs(total_pct - 100.0) > 0.05:
+        raise ValueError(
+            f"La somme des pourcentages de versement doit être égale à 100 % (actuellement {total_pct:.2f} %)."
+        )
+
+    # Ajuster l'éventuel centième résiduel pour que la somme vaille exactement 100.00 %
+    scaled_pcts = [round(f["pourcentage"] / total_pct * 100.0, 2) for f in active_alloc]
+    diff_pct = round(100.0 - sum(scaled_pcts), 2)
+    if diff_pct != 0.0 and scaled_pcts:
+        idx_max = max(range(len(scaled_pcts)), key=lambda i: scaled_pcts[i])
+        scaled_pcts[idx_max] = round(scaled_pcts[idx_max] + diff_pct, 2)
+    for f, p in zip(active_alloc, scaled_pcts):
+        f["pourcentage"] = p
+
+    total_steps = 5 if dry_run else 6
+    _notify(1, total_steps, "Authentification sur l'extranet Oriadys Suravenir...")
+    ctx = authenticate_oriadys_payment(username, password, timeout=timeout)
+
+    _notify(2, total_steps, f"Récupération des caractéristiques du contrat {contract_reference}...")
+    contract_meta = _oriadys_fetch_contract_meta(ctx, contract_reference, timeout=timeout)
+
+    _notify(3, total_steps, "Chargement du paramétrage, IBAN et date d'effet Suravenir...")
+    settings_json, mode_p, date_op, date_depot, date_effet = _oriadys_fetch_ve_settings_and_date(
+        ctx, contract_meta, timeout=timeout
+    )
+    pve = settings_json.get("parametrageVE") or {}
+    cadre_fiscal = str(pve.get("cadreFiscal") or "").strip().upper()
+
+    min_brut = float(pve.get("montantBrutMinimum") or 0.0)
+    if min_brut > 0 and gross < min_brut:
+        raise ValueError(
+            f"Le montant brut ({gross:,.2f} €) est inférieur au minimum Suravenir ({min_brut:,.2f} €)."
+        )
+
+    liste_taux = pve.get("listeTauxFrais") or []
+    taux_min = min((float(t.get("tauxMinimum", 0.0)) for t in liste_taux), default=0.0)
+    taux_max = max((float(t.get("tauxStandard", 10.0)) for t in liste_taux), default=10.0)
+    if fee_rate < taux_min or fee_rate > taux_max:
+        raise ValueError(
+            f"Le taux de frais ({fee_rate:.2f} %) doit être compris entre {taux_min:.2f} % et {taux_max:.2f} %."
+        )
+
+    ibans = mode_p.get("listeIban") or []
+    if not ibans:
+        raise ValueError(
+            "Aucun IBAN de prélèvement n'est enregistré sur ce contrat Suravenir ; "
+            "veuillez d'abord enregistrer un RIB sur Oriadys."
+        )
+    chosen_iban = None
+    if iban_id:
+        chosen_iban = next((x for x in ibans if str(x.get("idIban")) == str(iban_id)), None)
+    if chosen_iban is None:
+        chosen_iban = ibans[0]
+
+    liste_motifs = (pve.get("motifVersement") or {}).get("listeMotifVersement") or []
+    motif_obj = next(
+        (m for m in liste_motifs if str(m.get("codeMotifVersement")) == str(code_motif_versement)),
+        None,
+    )
+    if motif_obj is None and liste_motifs:
+        motif_obj = next((m for m in liste_motifs if str(m.get("codeMotifVersement")) == "22"), liste_motifs[0])
+    chosen_motif_code = str(motif_obj.get("codeMotifVersement") if motif_obj else code_motif_versement)
+    chosen_motif_label = str(motif_obj.get("libelleMotifVersement") if motif_obj else chosen_motif_code)
+
+    _notify(4, total_steps, "Récupération et appariement des supports éligibles Suravenir...")
+    headers = _oriadys_payment_headers(ctx)
+    r_sup = ctx["session"].post(
+        f"{ctx['portal_url']}/o/arkea-rest-endpoint-payment-life/v1.0/list-supports-exceptional-payment",
+        headers=headers,
+        json={
+            "identifiantPersonneExterne": contract_meta["external_person_id"],
+            "referenceContrat": contract_meta["contract_reference"],
+            "codePartenaire": str(ctx["partner_code"]),
+            "applicationId": str(ctx.get("application_id") or "PV"),
+            "codeModeReglement": "P",
+            "dateDepotFonds": date_depot,
+        },
+        timeout=timeout,
+    )
+    _raise_oriadys_http_error(r_sup, "list-supports-exceptional-payment")
+    oriadys_supports = (r_sup.json() or {}).get("listeSupport") or []
+    if not oriadys_supports:
+        raise RuntimeError("Oriadys Suravenir n'a retourné aucun support éligible pour ce versement.")
+
+    matched_by_isin: dict[str, dict] = {}
+    summary_supports: list[dict] = []
+    for fund_req in active_alloc:
+        sup = _match_fund_in_oriadys_supports(fund_req, oriadys_supports)
+        if sup is None:
+            raise ValueError(
+                f"Le support '{fund_req['nom']} ({fund_req['isin']})' est introuvable ou non éligible "
+                "au versement sur l'extranet Suravenir pour ce contrat."
+            )
+        sup_isin = str(sup.get("codeISIN") or "").strip().upper()
+        if sup_isin in matched_by_isin:
+            new_pct = round(matched_by_isin[sup_isin]["pourcentageRepartition"] + fund_req["pourcentage"], 2)
+            matched_by_isin[sup_isin]["pourcentageRepartition"] = _oriadys_json_number(new_pct)
+        else:
+            sup_copy = json.loads(json.dumps(sup))
+            sup_copy["pourcentageRepartition"] = _oriadys_json_number(fund_req["pourcentage"])
+            matched_by_isin[sup_isin] = sup_copy
+
+        summary_supports.append(
+            {
+                "Support": str(sup.get("libelleSupport") or fund_req["nom"]).strip(),
+                "Code ISIN Suravenir": sup_isin,
+                "Catégorie": str((sup.get("categorieSupport") or {}).get("libelleCategorie") or "").strip(),
+                "Versement (%)": fund_req["pourcentage"],
+            }
+        )
+
+    selected_supports = list(matched_by_isin.values())
+
+    per_allowed = _oriadys_is_per_deductible_allowed(pve)
+    effective_per_deductible = per_allowed if per_deductible is None else (bool(per_deductible) and per_allowed)
+
+    carac_per: dict = {
+        "deductibiliteVersement": False,
+        "absencePrecisionClient": False,
+    }
+    if effective_per_deductible:
+        regimes = pve.get("listeRegimeFiscalPER") or []
+        reg_obj = None
+        if per_code_regime_fiscal:
+            reg_obj = next(
+                (r for r in regimes if str(r.get("codeRegimeFiscal")) == str(per_code_regime_fiscal)),
+                None,
+            )
+        if reg_obj is None:
+            reg_obj = next(
+                (r for r in regimes if str(r.get("codeRegimeFiscal")) == "1"),
+                regimes[0] if regimes else None,
+            )
+        carac_per = {
+            "deductibiliteVersement": True,
+            "absencePrecisionClient": False,
+        }
+        if reg_obj:
+            carac_per["codeRegimeFiscal"] = reg_obj["codeRegimeFiscal"]
+            carac_per["libelleRegimeFiscal"] = reg_obj.get("libelleRegimeFiscal", "")
+
+    investor_profile_code = _oriadys_resolve_investor_profile_code(
+        ctx=ctx,
+        contract_meta=contract_meta,
+        settings_json=settings_json,
+        timeout=min(timeout, 20),
+    )
+
+    versement_obj = {
+        "dateOperation": date_op,
+        "dateDepotFonds": date_depot,
+        "dateEffet": date_effet,
+        "typeVersement": "NORMAL",
+        "typeSignature": "ELECTRONIQUE_A_DISTANCE",
+        "codeModeReglement": "P",
+        "iban": chosen_iban,
+        "codeMotifVersement": chosen_motif_code,
+        "montantBrut": _oriadys_json_number(gross),
+        "montantNet": 0,
+        "montantFrais": 0,
+        "tauxFrais": {"tauxFrais": fee_rate, "typeTauxFrais": "STANDARD"},
+        "dequalificationVolontaireDSK": False,
+        "transfertEntree": False,
+        "securisationPERP": False,
+        "conseilInvestissement": {
+            "codeProfilInvestisseur": investor_profile_code,
+            "refusConseilDistributeur": False,
+        },
+        "caracteristiquesPER": carac_per,
+        "listeSupport": selected_supports,
+    }
+
+    _notify(5, total_steps, "Contrôle métier des règles Suravenir (`control-entry-ve`)...")
+    control_types = [
+        "DATES",
+        "MONTANTS",
+        "SIGNATURE",
+        "PROPO",
+        "IBAN",
+        "CHOIX_SUPPORTS",
+        "REPARTITION_SUPPORTS",
+    ]
+    if cadre_fiscal == "PERIN":
+        control_types.append("CARACTERISTIQUES_PER")
+
+    ctrl_payload = {
+        "identifiantPersonneExterne": contract_meta["external_person_id"],
+        "referenceContrat": contract_meta["contract_reference"],
+        "codePartenaire": str(ctx["partner_code"]),
+        "applicationId": str(ctx.get("application_id") or "PV"),
+        "listeTypeControle": control_types,
+        "versementExceptionnel": versement_obj,
+    }
+    r_ctrl = ctx["session"].post(
+        f"{ctx['portal_url']}/o/arkea-rest-endpoint-payment-life/v1.0/control-entry-ve",
+        headers=headers,
+        json=ctrl_payload,
+        timeout=timeout,
+    )
+    _raise_oriadys_http_error(r_ctrl, "control-entry-ve", request_payload=ctrl_payload)
+    ctrl_data = r_ctrl.json() or {}
+    ctrl_errors = ctrl_data.get("listeErreurControle") or []
+    if ctrl_errors:
+        err_labels = [
+            str(e.get("libelle") or e.get("code") or e)
+            for e in ctrl_errors
+        ]
+        raise ValueError("Erreur(s) de contrôle Suravenir : " + " | ".join(err_labels))
+
+    iban_masked = (
+        f"{chosen_iban.get('codePays', 'FR')}{chosen_iban.get('codeControle', '')} "
+        f"{chosen_iban.get('numeroBban', '')}"
+    ).strip()
+    montant_net_estime = round(gross * (1.0 - fee_rate / 100.0), 2)
+
+    clients_contrats_url = ORIADYS_CLIENTS_CONTRATS_URL or f"{ctx['portal_url']}/clients-contrats"
+    redirect_target = (
+        f"{clients_contrats_url}"
+        f"?rp_portletId=com_arkea_suravenir_portal_common_payment_PaymentPortlet"
+        f"&rp_typeEvent=RETOUR_SIGNATURE_VERSEMENT_EXCEPTIONNEL"
+        f"&rp_originalTypeEvent=CREATION_VERSEMENT_EXCEPTIONNEL"
+        f"&rp_operationNumber="
+        f"&rp_from=com_arkea_suravenir_portal_common_person_management_PersonManagementPortlet"
+        f"&rp_previousFrom=undefined"
+        f"&rp_personId={urllib.parse.quote(contract_meta['external_person_id'], safe='')}"
+        f"&rp_partnerCode={urllib.parse.quote(str(ctx['partner_code']), safe='')}"
+        f"&rp_contractReference={urllib.parse.quote(contract_meta['contract_reference'], safe='')}"
+        f"&rp_productCode={urllib.parse.quote(contract_meta['product_code'], safe='')}"
+    )
+    callback_base = ctx.get("callback_url") or f"{ctx['portal_url']}/web/partenaire/callback"
+    url_retour = f"{callback_base}?redirect={urllib.parse.quote(redirect_target, safe='')}"
+
+    # SÉCURITÉ : toujours MISE_EN_ATTENTE (ne déclenche ni e-mail ni SMS client)
+    save_payload = {
+        "identifiantPersonneExterne": contract_meta["external_person_id"],
+        "referenceContrat": contract_meta["contract_reference"],
+        "codePartenaire": str(ctx["partner_code"]),
+        "applicationId": str(ctx.get("application_id") or "PV"),
+        "versement": versement_obj,
+        "identifiantEneUpload": None,
+        "urlRetourSignatureElectronique": url_retour,
+        "typeEnregistrement": "MISE_EN_ATTENTE",
+    }
+
+    if dry_run:
+        return {
+            "saved": False,
+            "dry_run": True,
+            "registration_type": "MISE_EN_ATTENTE",
+            "contract_reference": contract_meta["contract_reference"],
+            "external_person_id": contract_meta["external_person_id"],
+            "product_code": contract_meta["product_code"],
+            "product_label": contract_meta["product_label"],
+            "cadre_fiscal": cadre_fiscal,
+            "investor_profile_code": investor_profile_code,
+            "per_deductible": effective_per_deductible,
+            "montant_brut": gross,
+            "taux_frais": fee_rate,
+            "montant_net_estime": montant_net_estime,
+            "date_operation": date_op,
+            "date_depot_fonds": date_depot,
+            "date_effet": date_effet,
+            "iban_masked": iban_masked,
+            "motif_code": chosen_motif_code,
+            "motif_label": chosen_motif_label,
+            "supports": summary_supports,
+            "control_response": ctrl_data,
+            "save_payload_preview": save_payload,
+            "save_response": None,
+            "oriadys_url": ORIADYS_GROUP_CONTRATS_URL,
+        }
+
+    # Upload optionnel des pièces jointes SEAD puis sauvegarde EN ATTENTE uniquement
+    exchange_id: str | None = None
+    if attachments:
+        _notify(6, total_steps, "Envoi des pièces jointes puis mise en attente sur Suravenir...")
+        next_rank_by_type = {"RIB": 10, "ORIGINE_FONDS": 20, "DIVERS": 30}
+        for att in attachments:
+            att_bytes = att.get("content") or b""
+            if not att_bytes:
+                continue
+            p_type = str(att.get("piece_type") or "DIVERS").strip().upper()
+            if p_type not in next_rank_by_type:
+                p_type = "DIVERS"
+            rang = next_rank_by_type[p_type]
+            next_rank_by_type[p_type] = rang + 1
+            exchange_id = _oriadys_upload_sead_attachment(
+                ctx=ctx,
+                contract_meta=contract_meta,
+                montant_brut=gross,
+                filename=str(att.get("filename") or "piece_jointe.pdf"),
+                file_bytes=att_bytes,
+                piece_type=p_type,
+                rang=rang,
+                exchange_id=exchange_id,
+                timeout=timeout,
+            )
+    else:
+        _notify(6, total_steps, "Sauvegarde en attente (`MISE_EN_ATTENTE`, non envoyée) sur Suravenir...")
+
+    save_payload["identifiantEneUpload"] = exchange_id
+
+    r_save = ctx["session"].post(
+        f"{ctx['portal_url']}/o/arkea-rest-endpoint-payment-life/v1.0/save-exceptional-payment",
+        headers=headers,
+        json=save_payload,
+        timeout=timeout,
+    )
+    _raise_oriadys_http_error(r_save, "save-exceptional-payment", request_payload=save_payload)
+    save_data = r_save.json() or {}
+    save_errors = [
+        m.get("libelleMessage")
+        for m in (save_data.get("listeMessage") or [])
+        if str(m.get("niveauMessage") or "").upper() == "ERREUR" and m.get("libelleMessage")
+    ]
+    if save_errors:
+        raise ValueError("Erreur(s) lors de la mise en attente Suravenir : " + " | ".join(save_errors))
+
+    donnees_edition = save_data.get("donneesEdition") or {}
+    versement_edition = donnees_edition.get("versementEdition") or {}
+    cle_cro_mouvement = str(donnees_edition.get("cleCroMouvement") or "").strip()
+    rum = str(versement_edition.get("identifiantReferenceUniqueMandat") or "").strip()
+
+    edition_pdf_bytes: bytes | None = None
+    raw_pdf_b64 = save_data.get("editionPdf")
+    if isinstance(raw_pdf_b64, str) and raw_pdf_b64.strip():
+        try:
+            edition_pdf_bytes = base64.b64decode(raw_pdf_b64.strip())
+        except Exception:
+            edition_pdf_bytes = None
+
+    safe_ref = re.sub(r"[^A-Za-z0-9_-]+", "_", contract_meta["contract_reference"]).strip("_")
+    edition_pdf_filename = f"Recapitulatif_VE_Suravenir_{safe_ref}.pdf"
+    save_response_compact = {k: v for k, v in save_data.items() if k != "editionPdf"}
+
+    return {
+        "saved": True,
+        "dry_run": False,
+        "registration_type": "MISE_EN_ATTENTE",
+        "contract_reference": contract_meta["contract_reference"],
+        "external_person_id": contract_meta["external_person_id"],
+        "product_code": contract_meta["product_code"],
+        "product_label": contract_meta["product_label"],
+        "cadre_fiscal": cadre_fiscal,
+        "investor_profile_code": investor_profile_code,
+        "per_deductible": effective_per_deductible,
+        "montant_brut": gross,
+        "taux_frais": fee_rate,
+        "montant_net_estime": montant_net_estime,
+        "date_operation": date_op,
+        "date_depot_fonds": date_depot,
+        "date_effet": date_effet,
+        "iban_masked": iban_masked,
+        "motif_code": chosen_motif_code,
+        "motif_label": chosen_motif_label,
+        "exchange_id": exchange_id,
+        "cle_cro_mouvement": cle_cro_mouvement,
+        "rum": rum,
+        "edition_pdf_bytes": edition_pdf_bytes,
+        "edition_pdf_filename": edition_pdf_filename,
+        "supports": summary_supports,
+        "control_response": ctrl_data,
+        "save_response": save_response_compact,
+        "oriadys_url": ORIADYS_GROUP_CONTRATS_URL,
+    }
+
+
+# =============================================================================
+# Suravenir Oriadys — Préparation et mise en attente d'un arbitrage
+# =============================================================================
+
+_ORIADYS_ARBITRATION_CTX_CACHE: dict[tuple[str, str], tuple[float, dict]] = {}
+_ORIADYS_ARBITRATION_CACHE_TTL_SECONDS = 420.0
+
+
+def authenticate_oriadys_arbitration(
+    username: str,
+    password: str,
+    timeout: int = 30,
+    force_refresh: bool = False,
+) -> dict:
+    """
+    Authentifie l'utilisateur sur Oriadys Suravenir pour le portlet d'arbitrage
+    (`ArbitrationPortlet`) et récupère deux jetons OAuth2 PKCE sur la même session Liferay :
+    - `access_token` (client `ArbitrationPortlet`) pour `/o/arkea-rest-endpoint-arbitration/v1.0/*` et `/person2`
+    - `contract_access_token` (client `LifeConsultationPortlet`) pour `/o/arkea-rest-endpoint-contract-life/v1.0/contract-details/*`
+    """
+    clean_user = (username or "").strip()
+    pw_hash = hashlib.sha256((password or "").encode("utf-8")).hexdigest()
+    cache_key = (clean_user, pw_hash)
+    now_ts = time.monotonic()
+
+    if not force_refresh and cache_key in _ORIADYS_ARBITRATION_CTX_CACHE:
+        cached_at, cached_ctx = _ORIADYS_ARBITRATION_CTX_CACHE[cache_key]
+        if (now_ts - cached_at) < _ORIADYS_ARBITRATION_CACHE_TTL_SECONDS:
+            return cached_ctx
+    elif force_refresh:
+        _ORIADYS_ARBITRATION_CTX_CACHE.pop(cache_key, None)
+
+    sess, cc_html, plid, group_id = _oriadys_liferay_login(clean_user, password, timeout=timeout)
+    lp_arb = _oriadys_extract_portlet_params(
+        cc_html,
+        "com_arkea_suravenir_portal_common_arbitration_ArbitrationPortlet",
+    )
+    lp_lc = _oriadys_extract_portlet_params(
+        cc_html,
+        "com_arkea_suravenir_portal_common_life_consultation_LifeConsultationPortlet",
+    )
+
+    portal_url = str(lp_arb.get("portalUrl") or lp_lc.get("portalUrl") or ORIADYS_BASE_URL).rstrip("/")
+    arb_client_id = str(lp_arb.get("clientId") or "id-be39285a-6d86-4211-b92b-49449353c")
+    lc_client_id = str(lp_lc.get("clientId") or "id-d0911cf6-926a-b386-9e52-995c71d5aa61")
+
+    partner_code = str(lp_arb.get("userPartnerCode") or lp_lc.get("partnerCode") or "00344")
+    application_id = str(lp_arb.get("applicationId") or "PA")
+    callback_url = str(lp_arb.get("callbackURL") or f"{portal_url}/web/partenaire/callback")
+    can_free_arbitration = bool(lp_arb.get("hasPermissionEa2DrgGt", True))
+
+    access_token = _oriadys_oauth2_pkce_token(sess, portal_url, arb_client_id, timeout=timeout)
+    contract_access_token = _oriadys_oauth2_pkce_token(sess, portal_url, lc_client_id, timeout=timeout)
+
+    ctx = {
+        "session": sess,
+        "access_token": access_token,
+        "contract_access_token": contract_access_token,
+        "portal_url": portal_url,
+        "partner_code": partner_code,
+        "application_id": application_id,
+        "callback_url": callback_url,
+        "can_free_arbitration": can_free_arbitration,
+        "group_id": group_id,
+        "plid": plid,
+        "username": clean_user,
+        "password": password,
+        "_cache_key": cache_key,
+    }
+    _ORIADYS_ARBITRATION_CTX_CACHE[cache_key] = (time.monotonic(), ctx)
+    return ctx
+
+
+def _oriadys_arbitration_headers(ctx: dict, extra: dict | None = None) -> dict:
+    """En-têtes HTTP standards pour les endpoints `/o/arkea-rest-endpoint-arbitration/v1.0/*`."""
+    merged_extra = {
+        "APPLICATION_ID": str(ctx.get("application_id") or "PA"),
+        "PARTNER_CODE": str(ctx["partner_code"]),
+    }
+    if extra:
+        merged_extra.update(extra)
+    return _oriadys_payment_headers(ctx, extra=merged_extra)
+
+
+def _oriadys_fetch_arbitration_contract_meta(
+    ctx: dict,
+    contract_reference: str,
+    timeout: int = 30,
+) -> dict:
+    """Récupère les métadonnées Oriadys du contrat avec le jeton `LifeConsultationPortlet`."""
+    ref_clean = str(contract_reference or "").strip()
+    if not ref_clean:
+        raise ValueError("La référence du contrat Suravenir est requise.")
+    ref_enc = urllib.parse.quote(ref_clean, safe="")
+    url = f"{ctx['portal_url']}/o/arkea-rest-endpoint-contract-life/v1.0/contract-details/{ref_enc}"
+    lc_ctx = {**ctx, "access_token": ctx.get("contract_access_token") or ctx["access_token"]}
+    params = {"partnerCode": str(ctx["partner_code"])}
+    resp = ctx["session"].get(
+        url,
+        headers=_oriadys_payment_headers(lc_ctx),
+        params=params,
+        timeout=timeout,
+    )
+    if resp.status_code in (401, 403) and ctx.get("username") and ctx.get("password"):
+        cache_key = ctx.get("_cache_key")
+        if cache_key:
+            _ORIADYS_ARBITRATION_CTX_CACHE.pop(cache_key, None)
+        refreshed = authenticate_oriadys_arbitration(
+            ctx["username"],
+            ctx["password"],
+            timeout=timeout,
+            force_refresh=True,
+        )
+        ctx.update(refreshed)
+        lc_ctx = {**ctx, "access_token": ctx.get("contract_access_token") or ctx["access_token"]}
+        resp = ctx["session"].get(
+            f"{ctx['portal_url']}/o/arkea-rest-endpoint-contract-life/v1.0/contract-details/{ref_enc}",
+            headers=_oriadys_payment_headers(lc_ctx),
+            params=params,
+            timeout=timeout,
+        )
+    _raise_oriadys_http_error(resp, "contract-details")
+    data = resp.json() or {}
+    ext_pid = next(
+        (
+            str(part["externalPersonId"]).strip()
+            for part in (data.get("contractParticipants") or [])
+            if part.get("externalPersonId")
+        ),
+        "",
+    )
+    if not ext_pid:
+        raise RuntimeError(
+            f"Impossible d'identifier le souscripteur (`externalPersonId`) pour le contrat Suravenir '{ref_clean}'."
+        )
+    product = data.get("product") or {}
+    return {
+        "contract_reference": ref_clean,
+        "external_person_id": ext_pid,
+        "product_code": str(product.get("productCode") or "").strip(),
+        "product_label": str(product.get("productLabel") or "").strip(),
+        "bipoche": bool(product.get("bipocheManagementIndicator")),
+    }
+
+
+def _oriadys_arbitration_extract_errors(data: dict) -> list[str]:
+    """Extrait les messages d'erreur fonctionnels d'une réponse `/arkea-rest-endpoint-arbitration/v1.0/*`."""
+    errors: list[str] = []
+    for err in (data.get("listeMessagesErreur") or []):
+        if isinstance(err, dict):
+            msg = str(err.get("libelleMessage") or err.get("libelle") or err.get("message") or "").strip()
+        else:
+            msg = str(err or "").strip()
+        if msg and msg not in errors:
+            errors.append(msg)
+    for m in (data.get("listeMessages") or []):
+        if isinstance(m, dict) and str(m.get("niveauMessage") or "").upper() == "ERREUR":
+            msg = str(m.get("libelleMessage") or m.get("libelle") or "").strip()
+            if msg and msg not in errors:
+                errors.append(msg)
+    return errors
+
+
+def _match_fund_in_oriadys_arbitration_supports(fund_req: dict, supports: list[dict]) -> dict | None:
+    """
+    Apparie un support demandé (`{isin, nom, type}`) avec un élément de `listeSupports`
+    retourné par `output-support-list` ou `input-support-list` sur Oriadys Suravenir.
+    """
+    req_isin = str(fund_req.get("isin") or "").strip().upper()
+    req_nom = str(fund_req.get("nom") or "").strip()
+    req_type = str(fund_req.get("type") or "").strip()
+    req_nom_norm = _normalize_fund_label(req_nom)
+
+    if req_isin:
+        for sup in supports:
+            if str(sup.get("codeISIN") or "").strip().upper() == req_isin:
+                return sup
+
+    if req_nom_norm:
+        for sup in supports:
+            if _normalize_fund_label(sup.get("libelleSupport")) == req_nom_norm:
+                return sup
+
+    is_euro = (
+        "euro" in _normalize_fund_label(req_type)
+        or "fonds euro" in req_nom_norm
+        or "actif general" in req_nom_norm
+        or req_isin in {"QUA000001322", "VIE00000CESR", "SUR000004095"}
+    )
+    if is_euro:
+        euro_sups = [
+            sup
+            for sup in supports
+            if str(sup.get("typeSupport") or "").strip().upper() == "FONDS_EURO"
+            or str((sup.get("categorieSupport") or {}).get("codeCategorie") or "").strip().upper() == "FF"
+        ]
+        if len(euro_sups) == 1:
+            return euro_sups[0]
+        if len(euro_sups) > 1 and req_nom_norm:
+            req_tokens = set(re.findall(r"[a-z0-9]+", req_nom_norm)) - {"fonds", "euro", "support", "en"}
+            best_sup = None
+            best_score = -1
+            for es in euro_sups:
+                es_tokens = set(re.findall(r"[a-z0-9]+", _normalize_fund_label(es.get("libelleSupport"))))
+                score = len(req_tokens & es_tokens)
+                if score > best_score:
+                    best_score = score
+                    best_sup = es
+            if best_sup is not None:
+                return best_sup
+    return None
+
+
+def fetch_suravenir_arbitrage_context(
+    username: str,
+    password: str,
+    contract_reference: str,
+    timeout: int = 45,
+) -> dict:
+    """
+    Charge en lecture seule les paramètres d'arbitrage Suravenir
+    (`output-support-list` : soldes arbitrables, montant minimum d'arbitrage,
+    nombre d'arbitrages gratuits restants, types de signature autorisés).
+    """
+    ctx = authenticate_oriadys_arbitration(username, password, timeout=timeout)
+    contract_meta = _oriadys_fetch_arbitration_contract_meta(ctx, contract_reference, timeout=timeout)
+    today_ymd = datetime.now().strftime("%Y-%m-%d")
+    headers = _oriadys_arbitration_headers(ctx)
+    req_payload = {
+        "identifiantPersonneExterne": contract_meta["external_person_id"],
+        "referenceContrat": contract_meta["contract_reference"],
+        "typeArbitrage": "ARBITRAGE",
+        "dateOperation": today_ymd,
+        "typeSignature": "ELECTRONIQUE_A_DISTANCE",
+    }
+    r_out = ctx["session"].post(
+        f"{ctx['portal_url']}/o/arkea-rest-endpoint-arbitration/v1.0/output-support-list",
+        headers=headers,
+        json=req_payload,
+        timeout=timeout,
+    )
+    _raise_oriadys_http_error(r_out, "output-support-list", request_payload=req_payload)
+    out_data = r_out.json() or {}
+    out_errors = _oriadys_arbitration_extract_errors(out_data)
+    if out_errors:
+        raise ValueError("Blocage Suravenir sur ce contrat : " + " | ".join(out_errors))
+
+    return {
+        "contract_reference": contract_meta["contract_reference"],
+        "external_person_id": contract_meta["external_person_id"],
+        "product_code": contract_meta["product_code"],
+        "product_label": contract_meta["product_label"] or str(out_data.get("libelleProduit") or "").strip(),
+        "date_operation": today_ymd,
+        "montant_minimum_arbitrage": float(out_data.get("montantMinimumArbitrage") or 0.0),
+        "nombre_arbitrage_gratuit": int(out_data.get("nombreArbitrageGratuit") or 0),
+        "liste_arbitrage_gratuit": out_data.get("listeArbitrageGratuitContrat") or [],
+        "liste_type_signature": out_data.get("listeTypeSignature") or [],
+        "can_free_arbitration": bool(ctx.get("can_free_arbitration", True)),
+        "output_supports": out_data.get("listeSupports") or [],
+        "messages": [
+            m.get("libelleMessage")
+            for m in (out_data.get("listeMessages") or [])
+            if isinstance(m, dict) and m.get("libelleMessage")
+        ],
+    }
+
+
+def prepare_and_save_suravenir_arbitrage_draft(
+    username: str,
+    password: str,
+    contract_reference: str,
+    supports_desinvestissement: list[dict],
+    supports_reinvestissement: list[dict],
+    arbitrage_gratuit: bool = False,
+    dry_run: bool = False,
+    progress_callback=None,
+    timeout: int = 60,
+) -> dict:
+    """
+    Prépare et contrôle un arbitrage sur l'extranet Suravenir (Oriadys),
+    puis crée la demande EN ATTENTE (`typeAction="MISE_EN_ATTENTE"`,
+    `typeArbitrage="PROPOSITION"`, `typeSignature="ELECTRONIQUE_A_DISTANCE"`)
+    sans jamais l'envoyer au client (aucun mail/SMS déclenché).
+    Lorsque `dry_run=True`, s'arrête après `control-arbitration`.
+    """
+    def _notify(step: int, total: int, message: str) -> None:
+        if progress_callback:
+            progress_callback(step, total, message)
+
+    active_out = [
+        {
+            "isin": str(f.get("isin") or "").strip().upper(),
+            "nom": str(f.get("nom") or "").strip(),
+            "type": str(f.get("type") or "").strip(),
+            "pourcentage": round(float(f.get("pourcentage") or 0.0), 2),
+        }
+        for f in (supports_desinvestissement or [])
+        if float(f.get("pourcentage") or 0.0) > 0
+    ]
+    if not active_out:
+        raise ValueError("Aucun support à désinvestir (> 0 %) n'a été sélectionné.")
+    for f_out in active_out:
+        if f_out["pourcentage"] > 100.0 + 1e-6:
+            raise ValueError(
+                f"Le pourcentage de désinvestissement de '{f_out['nom'] or f_out['isin']}' dépasse 100 %."
+            )
+
+    active_in = [
+        {
+            "isin": str(f.get("isin") or "").strip().upper(),
+            "nom": str(f.get("nom") or "").strip(),
+            "type": str(f.get("type") or "").strip(),
+            "pourcentage": round(float(f.get("pourcentage") or 0.0), 2),
+        }
+        for f in (supports_reinvestissement or [])
+        if float(f.get("pourcentage") or 0.0) > 0
+    ]
+    if not active_in:
+        raise ValueError("Aucun support à réinvestir (> 0 %) n'a été sélectionné.")
+
+    total_in_pct = sum(f["pourcentage"] for f in active_in)
+    if abs(total_in_pct - 100.0) > 0.05:
+        raise ValueError(
+            f"La somme des pourcentages de réinvestissement doit être égale à 100 % (actuellement {total_in_pct:.2f} %)."
+        )
+    scaled_in = [round(f["pourcentage"] / total_in_pct * 100.0, 2) for f in active_in]
+    diff_in = round(100.0 - sum(scaled_in), 2)
+    if diff_in != 0.0 and scaled_in:
+        idx_max = max(range(len(scaled_in)), key=lambda i: scaled_in[i])
+        scaled_in[idx_max] = round(scaled_in[idx_max] + diff_in, 2)
+    for f_in, p_in in zip(active_in, scaled_in):
+        f_in["pourcentage"] = p_in
+
+    total_steps = 5 if dry_run else 6
+    _notify(1, total_steps, "Authentification sur l'extranet Oriadys Suravenir...")
+    ctx = authenticate_oriadys_arbitration(username, password, timeout=timeout)
+
+    _notify(2, total_steps, f"Récupération des caractéristiques du contrat {contract_reference}...")
+    contract_meta = _oriadys_fetch_arbitration_contract_meta(ctx, contract_reference, timeout=timeout)
+
+    today_ymd = datetime.now().strftime("%Y-%m-%d")
+    headers = _oriadys_arbitration_headers(ctx)
+
+    _notify(3, total_steps, "Récupération des supports arbitrables et vérification du désinvestissement...")
+    out_req_payload = {
+        "identifiantPersonneExterne": contract_meta["external_person_id"],
+        "referenceContrat": contract_meta["contract_reference"],
+        "typeArbitrage": "ARBITRAGE",
+        "dateOperation": today_ymd,
+        "typeSignature": "ELECTRONIQUE_A_DISTANCE",
+    }
+    r_out = ctx["session"].post(
+        f"{ctx['portal_url']}/o/arkea-rest-endpoint-arbitration/v1.0/output-support-list",
+        headers=headers,
+        json=out_req_payload,
+        timeout=timeout,
+    )
+    _raise_oriadys_http_error(r_out, "output-support-list", request_payload=out_req_payload)
+    out_data = r_out.json() or {}
+    out_errors = _oriadys_arbitration_extract_errors(out_data)
+    if out_errors:
+        raise ValueError("Blocage Suravenir sur ce contrat : " + " | ".join(out_errors))
+
+    sig_types = out_data.get("listeTypeSignature") or []
+    if sig_types and "ELECTRONIQUE_A_DISTANCE" not in sig_types:
+        raise ValueError(
+            "La signature électronique à distance (SEAD) n'est pas autorisée en arbitrage sur ce contrat Suravenir."
+        )
+
+    out_supports = out_data.get("listeSupports") or []
+    if not out_supports:
+        raise RuntimeError("Oriadys Suravenir n'a retourné aucun support disponible à la sortie.")
+
+    selected_out_by_key: dict[tuple[str, str], dict] = {}
+    summary_out: list[dict] = []
+    montant_brut_estime = 0.0
+    for f_out in active_out:
+        sup = _match_fund_in_oriadys_arbitration_supports(f_out, out_supports)
+        if sup is None:
+            raise ValueError(
+                f"Le support à désinvestir '{f_out['nom']} ({f_out['isin']})' est introuvable sur ce contrat Suravenir."
+            )
+        solde_arb = float(sup.get("montantSoldeArbitrable") or 0.0)
+        if solde_arb <= 0:
+            raise ValueError(
+                f"Le support '{sup.get('libelleSupport') or f_out['nom']}' a un solde arbitrable nul sur Suravenir."
+            )
+        sup_isin = str(sup.get("codeISIN") or "").strip().upper()
+        comp = str(sup.get("compartiment") or "LIBRE").strip()
+        key = (sup_isin, comp)
+        pct_val = f_out["pourcentage"]
+        if key in selected_out_by_key:
+            merged_pct = min(100.0, round(float(selected_out_by_key[key]["pourcentageRepartitionVente"]) + pct_val, 2))
+            selected_out_by_key[key]["pourcentageRepartitionVente"] = _oriadys_json_number(merged_pct)
+        else:
+            selected_out_by_key[key] = {
+                "codeISIN": sup_isin,
+                "compartiment": comp,
+                "typeRepartition": "POURCENTAGE",
+                "pourcentageRepartitionVente": _oriadys_json_number(pct_val),
+                "montantVente": 0,
+                "nombrePartsVente": 0,
+            }
+        est_eur = round(solde_arb * pct_val / 100.0, 2)
+        montant_brut_estime = round(montant_brut_estime + est_eur, 2)
+        summary_out.append(
+            {
+                "Support": str(sup.get("libelleSupport") or f_out["nom"]).strip(),
+                "Code ISIN Suravenir": sup_isin,
+                "Solde arbitrable (€)": round(solde_arb, 2),
+                "Désinvest (%)": pct_val,
+                "Montant estimé (€)": est_eur,
+            }
+        )
+
+    selected_out = list(selected_out_by_key.values())
+    min_arb = float(out_data.get("montantMinimumArbitrage") or 0.0)
+    if min_arb > 0 and montant_brut_estime < min_arb:
+        raise ValueError(
+            f"Le montant estimé de l'arbitrage ({montant_brut_estime:,.2f} €) est inférieur au minimum Suravenir ({min_arb:,.2f} €)."
+        )
+
+    _notify(4, total_steps, "Récupération des supports éligibles au réinvestissement et frais...")
+    in_req_payload = {
+        "identifiantPersonneExterne": contract_meta["external_person_id"],
+        "referenceContrat": contract_meta["contract_reference"],
+        "typeArbitrage": "ARBITRAGE",
+        "dateOperation": today_ymd,
+        "listeSupports": selected_out,
+        "typeSignature": "ELECTRONIQUE_A_DISTANCE",
+    }
+    r_in = ctx["session"].post(
+        f"{ctx['portal_url']}/o/arkea-rest-endpoint-arbitration/v1.0/input-support-list",
+        headers=headers,
+        json=in_req_payload,
+        timeout=timeout,
+    )
+    _raise_oriadys_http_error(r_in, "input-support-list", request_payload=in_req_payload)
+    in_data = r_in.json() or {}
+    in_errors = _oriadys_arbitration_extract_errors(in_data)
+    if in_errors:
+        raise ValueError("Erreur Suravenir lors du chargement des supports d'entrée : " + " | ".join(in_errors))
+
+    in_supports = in_data.get("listeSupports") or []
+    if not in_supports:
+        raise RuntimeError("Oriadys Suravenir n'a retourné aucun support éligible au réinvestissement.")
+
+    selected_in_by_key: dict[tuple[str, str], dict] = {}
+    summary_in: list[dict] = []
+    for f_in in active_in:
+        sup = _match_fund_in_oriadys_arbitration_supports(f_in, in_supports)
+        if sup is None:
+            raise ValueError(
+                f"Le support à réinvestir '{f_in['nom']} ({f_in['isin']})' est introuvable ou non éligible sur ce contrat Suravenir."
+            )
+        sup_isin = str(sup.get("codeISIN") or "").strip().upper()
+        comp = str(sup.get("compartiment") or "LIBRE").strip()
+        key = (sup_isin, comp)
+        pct_val = f_in["pourcentage"]
+        if key in selected_in_by_key:
+            merged_pct = round(float(selected_in_by_key[key]["pourcentageRepartitionEntree"]) + pct_val, 2)
+            selected_in_by_key[key]["pourcentageRepartitionEntree"] = _oriadys_json_number(merged_pct)
+        else:
+            selected_in_by_key[key] = {
+                "pourcentageRepartitionEntree": _oriadys_json_number(pct_val),
+                "codeISIN": sup_isin,
+                "libelleSupport": str(sup.get("libelleSupport") or f_in["nom"]).strip(),
+                "libelleSocieteGestion": str(sup.get("libelleSocieteGestion") or "").strip(),
+                "produitComplexe": bool(sup.get("produitComplexe", False)),
+                "compartiment": comp,
+                "identifiantSessionQuestionnaire": "",
+            }
+        summary_in.append(
+            {
+                "Support": str(sup.get("libelleSupport") or f_in["nom"]).strip(),
+                "Code ISIN Suravenir": sup_isin,
+                "Catégorie": str((sup.get("categorieSupport") or {}).get("libelleCategorie") or "").strip(),
+                "Réinvest (%)": pct_val,
+                "Montant estimé (€)": round(montant_brut_estime * pct_val / 100.0, 2),
+            }
+        )
+
+    selected_in = list(selected_in_by_key.values())
+
+    pf = in_data.get("parametrageFrais") or {}
+    code_frais = str(pf.get("codeTypeFrais") or "POURCENTAGE").strip().upper()
+    effective_free = bool(arbitrage_gratuit and ctx.get("can_free_arbitration", True))
+    if code_frais == "FORFAIT":
+        fee_flat = 0 if effective_free else _oriadys_json_number(float(pf.get("montantForfaitFrais") or 0.0))
+        frais_obj = {"codeTypeFrais": "FORFAIT", "montantForfaitFrais": fee_flat}
+        frais_estimes = float(fee_flat)
+    else:
+        fee_rate_val = 0 if effective_free else _oriadys_json_number(float(pf.get("tauxFrais") or 0.0))
+        frais_obj = {"codeTypeFrais": code_frais, "tauxFrais": fee_rate_val}
+        frais_estimes = (
+            0.0
+            if effective_free
+            else float(pf.get("montantFraisCalcules") or round(montant_brut_estime * float(fee_rate_val) / 100.0, 2))
+        )
+
+    investor_profile_code = _oriadys_resolve_investor_profile_code(
+        ctx=ctx,
+        contract_meta=contract_meta,
+        settings_json=out_data,
+        timeout=min(timeout, 20),
+    )
+
+    arbitrage_obj = {
+        "typeSignature": "ELECTRONIQUE_A_DISTANCE",
+        "dateEffet": today_ymd,
+        "dateOperation": today_ymd,
+        "conseilInvestissement": {
+            "codeProfilInvestisseur": investor_profile_code,
+            "identifiantSessionQuestionnaire": False,
+            "profilInvestisseurMisAJour": False,
+            "refusConseilDistributeur": False,
+        },
+        "frais": frais_obj,
+        "montantBrutArbitrage": 0,
+        "montantNetArbitrage": 0,
+        "signatureProtocole": False,
+        "listeSupportsEntreeChoisis": selected_in,
+        "listeSupportsSortieChoisis": selected_out,
+        "dequalificationDSK": False,
+    }
+
+    _notify(5, total_steps, "Contrôle métier de l'arbitrage Suravenir (`control-arbitration`)...")
+    ctrl_payload = {
+        "arbitrage": arbitrage_obj,
+        "identifiantPersonneExterne": contract_meta["external_person_id"],
+        "referenceContrat": contract_meta["contract_reference"],
+        "typeArbitrage": "ARBITRAGE",
+        "listeTypeControle": ["PROPO", "SUPPORTS_SORTIE", "SUPPORTS_ENTREE", "FRAIS"],
+    }
+    r_ctrl = ctx["session"].post(
+        f"{ctx['portal_url']}/o/arkea-rest-endpoint-arbitration/v1.0/control-arbitration",
+        headers=headers,
+        json=ctrl_payload,
+        timeout=timeout,
+    )
+    _raise_oriadys_http_error(r_ctrl, "control-arbitration", request_payload=ctrl_payload)
+    ctrl_data = r_ctrl.json() or {}
+    ctrl_errors = _oriadys_arbitration_extract_errors(ctrl_data)
+    if ctrl_errors:
+        raise ValueError("Erreur(s) de contrôle Suravenir : " + " | ".join(ctrl_errors))
+
+    frais_calcules = float(ctrl_data.get("montantFraisCalcules") or frais_estimes)
+
+    clients_contrats_url = ORIADYS_CLIENTS_CONTRATS_URL or f"{ctx['portal_url']}/clients-contrats"
+    redirect_target = (
+        f"{clients_contrats_url}"
+        f"?rp_portletId=com_arkea_suravenir_portal_common_arbitration_ArbitrationPortlet"
+        f"&rp_typeEvent=RETOUR_SIGNATURE_ARBITRAGE"
+        f"&rp_originalTypeEvent=CREATION_ARBITRAGE"
+        f"&rp_from=com_arkea_suravenir_portal_common_life_consultation_LifeConsultationPortlet"
+        f"&rp_previousFrom=CREATION_ARBITRAGE"
+        f"&rp_personId={urllib.parse.quote(contract_meta['external_person_id'], safe='')}"
+        f"&rp_partnerCode={urllib.parse.quote(str(ctx['partner_code']), safe='')}"
+        f"&rp_contractReference={urllib.parse.quote(contract_meta['contract_reference'], safe='')}"
+        f"&rp_featureCode={urllib.parse.quote(str(ctx.get('application_id') or 'PA'), safe='')}"
+        f"&rp_productCode={urllib.parse.quote(contract_meta['product_code'], safe='')}"
+        f"&rp_operationNumber="
+    )
+    callback_base = ctx.get("callback_url") or f"{ctx['portal_url']}/web/partenaire/callback"
+    url_retour = f"{callback_base}?redirect={urllib.parse.quote(redirect_target, safe='')}"
+
+    # SÉCURITÉ : toujours MISE_EN_ATTENTE + PROPOSITION (n'envoie ni e-mail ni SMS au client)
+    save_payload = {
+        "arbitrage": arbitrage_obj,
+        "identifiantPersonneExterne": contract_meta["external_person_id"],
+        "referenceContrat": contract_meta["contract_reference"],
+        "typeArbitrage": "PROPOSITION",
+        "typeAction": "MISE_EN_ATTENTE",
+        "urlRetourSignatureElectronique": url_retour,
+    }
+
+    if dry_run:
+        return {
+            "saved": False,
+            "dry_run": True,
+            "type_action": "MISE_EN_ATTENTE",
+            "type_arbitrage": "PROPOSITION",
+            "contract_reference": contract_meta["contract_reference"],
+            "external_person_id": contract_meta["external_person_id"],
+            "product_code": contract_meta["product_code"],
+            "product_label": contract_meta["product_label"] or str(out_data.get("libelleProduit") or "").strip(),
+            "investor_profile_code": investor_profile_code,
+            "date_operation": today_ymd,
+            "montant_brut_estime": montant_brut_estime,
+            "frais_estimes": round(frais_calcules, 2),
+            "arbitrage_gratuit": effective_free,
+            "supports_sortie": summary_out,
+            "supports_entree": summary_in,
+            "control_response": ctrl_data,
+            "save_payload_preview": save_payload,
+            "save_response": None,
+            "oriadys_url": ORIADYS_GROUP_CONTRATS_URL,
+        }
+
+    _notify(6, total_steps, "Sauvegarde en attente (`MISE_EN_ATTENTE`, non envoyée) sur Suravenir...")
+    r_save = ctx["session"].post(
+        f"{ctx['portal_url']}/o/arkea-rest-endpoint-arbitration/v1.0/save-arbitration",
+        headers=headers,
+        json=save_payload,
+        timeout=timeout,
+    )
+    _raise_oriadys_http_error(r_save, "save-arbitration", request_payload=save_payload)
+    save_data = r_save.json() or {}
+    save_errors = _oriadys_arbitration_extract_errors(save_data)
+    if save_errors:
+        raise ValueError("Erreur(s) lors de la mise en attente de l'arbitrage Suravenir : " + " | ".join(save_errors))
+
+    numero_operation = str(
+        save_data.get("numeroOperation")
+        or (save_data.get("donneesEdition") or {}).get("cleCroMouvement")
+        or ""
+    ).strip()
+
+    edition_pdf_bytes: bytes | None = None
+    raw_pdf_b64 = save_data.get("fluxEditionPDF") or save_data.get("editionPdf")
+    if isinstance(raw_pdf_b64, str) and raw_pdf_b64.strip():
+        try:
+            edition_pdf_bytes = base64.b64decode(raw_pdf_b64.strip())
+        except Exception:
+            edition_pdf_bytes = None
+
+    safe_ref = re.sub(r"[^A-Za-z0-9_-]+", "_", contract_meta["contract_reference"]).strip("_")
+    edition_pdf_filename = f"Recapitulatif_Arbitrage_Suravenir_{safe_ref}.pdf"
+    save_response_compact = {k: v for k, v in save_data.items() if k not in ("fluxEditionPDF", "editionPdf")}
+
+    return {
+        "saved": True,
+        "dry_run": False,
+        "type_action": "MISE_EN_ATTENTE",
+        "type_arbitrage": "PROPOSITION",
+        "contract_reference": contract_meta["contract_reference"],
+        "external_person_id": contract_meta["external_person_id"],
+        "product_code": contract_meta["product_code"],
+        "product_label": contract_meta["product_label"] or str(out_data.get("libelleProduit") or "").strip(),
+        "investor_profile_code": investor_profile_code,
+        "date_operation": today_ymd,
+        "montant_brut_estime": montant_brut_estime,
+        "frais_estimes": round(frais_calcules, 2),
+        "arbitrage_gratuit": effective_free,
+        "numero_operation": numero_operation,
+        "edition_pdf_bytes": edition_pdf_bytes,
+        "edition_pdf_filename": edition_pdf_filename,
+        "supports_sortie": summary_out,
+        "supports_entree": summary_in,
+        "control_response": ctrl_data,
+        "save_response": save_response_compact,
+        "oriadys_url": ORIADYS_GROUP_CONTRATS_URL,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Extranet APICIL / Stellium (https://hub-stellium.avepargne.fr)
+# ---------------------------------------------------------------------------
+
+
+class ApicilOtpRequiredError(RuntimeError):
+    """Exception levée lorsqu'APICIL demande un code de sécurité 2FA (errorCode 902)."""
+
+    def __init__(
+        self,
+        message: str,
+        contact: str = "",
+        type_contact: str = "EMAIL",
+        period_days: int = 90,
+        error_code: int = 902,
+    ):
+        super().__init__(message)
+        self.message = str(message or "")
+        self.contact = str(contact or "")
+        self.type_contact = str(type_contact or "EMAIL")
+        self.period_days = int(period_days or 90)
+        self.error_code = int(error_code or 902)
+
+
+def load_apicil_device_cookies(vault_path: Path = APICIL_DEVICE_VAULT_PATH) -> dict:
+    """Charge les cookies d'appareil de confiance APICIL (`SAID_*`) depuis le coffre chiffré."""
+    if not vault_path.exists():
+        return {"cookies": {}, "saved_at": None}
+    try:
+        token = vault_path.read_bytes()
+        data = json.loads(get_fernet().decrypt(token).decode("utf-8"))
+        cookies = data.get("cookies") if isinstance(data, dict) else {}
+        if not isinstance(cookies, dict):
+            cookies = {}
+        clean_cookies = {
+            str(k): str(v)
+            for k, v in cookies.items()
+            if k and v is not None
+        }
+        return {
+            "cookies": clean_cookies,
+            "saved_at": data.get("saved_at") if isinstance(data, dict) else None,
+        }
+    except (OSError, InvalidToken, ValueError, json.JSONDecodeError):
+        return {"cookies": {}, "saved_at": None}
+
+
+def save_apicil_device_cookies(
+    cookies: dict[str, str],
+    vault_path: Path = APICIL_DEVICE_VAULT_PATH,
+) -> Path:
+    """Chiffre et enregistre les cookies d'appareil de confiance APICIL (chmod 0600)."""
+    clean_cookies = {
+        str(k): str(v)
+        for k, v in (cookies or {}).items()
+        if k and v is not None and str(v).strip()
+    }
+    if vault_path == APICIL_DEVICE_VAULT_PATH:
+        ensure_secret_dir()
+    else:
+        vault_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(
+        {
+            "cookies": clean_cookies,
+            "saved_at": datetime.now(timezone.utc).isoformat(),
+        },
+        ensure_ascii=False,
+    ).encode("utf-8")
+    token = get_fernet().encrypt(payload)
+    vault_path.write_bytes(token)
+    try:
+        vault_path.chmod(0o600)
+    except OSError:
+        pass
+    return vault_path
+
+
+def delete_apicil_device_cookies(vault_path: Path = APICIL_DEVICE_VAULT_PATH) -> None:
+    """Supprime les cookies d'appareil de confiance APICIL du coffre local."""
+    if vault_path.exists():
+        vault_path.unlink()
+
+
+def apicil_device_cookies_exist(vault_path: Path = APICIL_DEVICE_VAULT_PATH) -> bool:
+    """Indique si des cookies d'appareil de confiance APICIL sont enregistrés."""
+    if not vault_path.exists():
+        return False
+    loaded = load_apicil_device_cookies(vault_path=vault_path)
+    return bool(loaded.get("cookies"))
+
+
+def _apicil_build_jeton(timestamp: int, username: str) -> str:
+    """Construit le jeton CSRF HS256 attendu par `POST /auth` (Base64 standard)."""
+    header_b = json.dumps({"alg": "HS256", "typ": "JWT"}, separators=(",", ":")).encode("utf-8")
+    payload_b = json.dumps({"iat": int(timestamp), "sub": (username or "").strip()}, separators=(",", ":")).encode("utf-8")
+    hdr = base64.b64encode(header_b).decode("ascii")
+    pld = base64.b64encode(payload_b).decode("ascii")
+    signing_input = f"{hdr}.{pld}"
+    sig = base64.b64encode(
+        hmac.new(APICIL_CSRF_KEY, signing_input.encode("utf-8"), hashlib.sha256).digest()
+    ).decode("ascii")
+    return f"{signing_input}.{sig}"
+
+
+def _apicil_base_headers() -> dict[str, str]:
+    return {
+        "source-api": "COSY3",
+        "Origin": APICIL_FRONT_ORIGIN,
+        "Referer": f"{APICIL_FRONT_ORIGIN}/",
+        "x-contexte-traduction": "",
+        "Accept": "application/json, text/plain, */*",
+    }
+
+
+def authenticate_apicil(
+    username: str,
+    password: str,
+    otp: str | None = None,
+    remember_device: bool = True,
+    timeout: int = 20,
+    device_vault_path: Path = APICIL_DEVICE_VAULT_PATH,
+) -> dict:
+    """
+    Authentifie l'utilisateur sur `https://hub-stellium.avepargne.fr/auth`.
+    Charge et persiste le cookie d'appareil de confiance `SAID_*` (90 jours) si `remember_device=True`.
+    Lève `ApicilOtpRequiredError` si l'API renvoie errorCode=902 (code 2FA requis).
+    """
+    clean_user = (username or "").strip()
+    raw_password = password or ""
+    if not clean_user or not raw_password:
+        raise ValueError("Identifiant et mot de passe APICIL requis.")
+
+    session = requests.Session()
+    session.headers.update(_apicil_base_headers())
+
+    saved_device = load_apicil_device_cookies(vault_path=device_vault_path)
+    for cname, cval in (saved_device.get("cookies") or {}).items():
+        session.cookies.set(cname, cval, domain=".avepargne.fr", path="/")
+
+    r_ts = session.get(
+        f"{APICIL_HUB_BASE}/interne/timestamp",
+        headers={"correlation": secrets.token_hex(8)},
+        timeout=timeout,
+    )
+    r_ts.raise_for_status()
+    ts_data = r_ts.json() or {}
+    timestamp = int(ts_data.get("timestamp") or time.time())
+
+    jeton = _apicil_build_jeton(timestamp, clean_user)
+    auth_payload: dict[str, object] = {
+        "username": clean_user,
+        "password": raw_password,
+        "jeton": jeton,
+    }
+    clean_otp = (otp or "").strip()
+    if clean_otp:
+        auth_payload["otp"] = clean_otp
+        auth_payload["navigateurConfiance"] = bool(remember_device)
+
+    r_auth = session.post(
+        f"{APICIL_HUB_BASE}/auth",
+        headers={
+            "correlation": secrets.token_hex(8),
+            "Content-Type": "application/json",
+        },
+        json=auth_payload,
+        timeout=timeout,
+    )
+
+    if r_auth.status_code == 400:
+        try:
+            err_data = r_auth.json() or {}
+        except ValueError:
+            err_data = {}
+        err_code = err_data.get("errorCode")
+        err_msg = str(err_data.get("message") or r_auth.text or "Requête invalide")
+        if str(err_code) == "902":
+            raise ApicilOtpRequiredError(
+                message=err_msg,
+                contact=str(err_data.get("contact") or ""),
+                type_contact=str(err_data.get("typeContact") or "EMAIL"),
+                period_days=int(err_data.get("periodeRenouvellementAuthForte") or 90),
+                error_code=902,
+            )
+        raise RuntimeError(f"Erreur authentification APICIL ({err_code}) : {err_msg}")
+
+    r_auth.raise_for_status()
+    auth_data = r_auth.json() or {}
+    access_token = str(auth_data.get("accessToken") or "").strip()
+    if not access_token:
+        raise RuntimeError("Jeton d'accès APICIL absent dans la réponse /auth.")
+
+    session.headers["Authorization"] = f"Bearer {access_token}"
+
+    said_cookies: dict[str, str] = {}
+    for ck in r_auth.cookies:
+        if ck.name.startswith("SAID_") and ck.value:
+            said_cookies[ck.name] = ck.value
+    for ck in session.cookies:
+        if ck.name.startswith("SAID_") and ck.value:
+            said_cookies[ck.name] = ck.value
+
+    trusted_device_saved = False
+    if remember_device and said_cookies:
+        merged_cookies = dict(saved_device.get("cookies") or {})
+        merged_cookies.update(said_cookies)
+        save_apicil_device_cookies(merged_cookies, vault_path=device_vault_path)
+        trusted_device_saved = True
+
+    return {
+        "session": session,
+        "access_token": access_token,
+        "trusted_device_saved": trusted_device_saved,
+    }
+
+
+def resend_apicil_otp(username: str, password: str, timeout: int = 20) -> dict:
+    """Demande le renvoi du code de sécurité 2FA APICIL par email/SMS."""
+    clean_user = (username or "").strip()
+    raw_password = password or ""
+    if not clean_user or not raw_password:
+        raise ValueError("Identifiant et mot de passe APICIL requis.")
+
+    headers = _apicil_base_headers()
+    headers["correlation"] = secrets.token_hex(8)
+    headers["Content-Type"] = "application/json"
+
+    resp = requests.post(
+        f"{APICIL_HUB_BASE}/interne/authforte/otp/renvoyer",
+        headers=headers,
+        json={"username": clean_user, "password": raw_password},
+        timeout=timeout,
+    )
+    resp.raise_for_status()
+    try:
+        return resp.json() or {"sent": True}
+    except ValueError:
+        return {"sent": True}
+
+
+def fetch_apicil_contracts_list(apicil_ctx: dict, timeout: int = 20) -> list[dict]:
+    """Récupère la liste paginée de tous les contrats actifs sur APICIL Hub."""
+    session = apicil_ctx["session"]
+    results: list[dict] = []
+    page = 1
+    total = None
+
+    while True:
+        resp = session.get(
+            f"{APICIL_HUB_BASE}/contrats",
+            params={
+                "exclureContratRachetesOuDenouesOuClos": "true",
+                "codesTypeProduitsAExclure": "PRDEF,ART39,RENTE,CT,NOMI",
+                "motCle": "",
+                "pageEnCours": page,
+                "champTri": "CONTRATID",
+                "ordreTri": "DESC",
+            },
+            headers={"correlation": secrets.token_hex(8)},
+            timeout=timeout,
+        )
+        resp.raise_for_status()
+        payload = resp.json() or {}
+        items = payload.get("contrats") or []
+        pagination = payload.get("pagination") or {}
+        if pagination.get("total") is not None:
+            try:
+                total = int(pagination["total"])
+            except (TypeError, ValueError):
+                pass
+
+        if not items:
+            break
+        results.extend(items)
+        if total is not None and len(results) >= total:
+            break
+        if page >= 50:
+            break
+        page += 1
+
+    return results
+
+
+def _sanitize_apicil_detail(detail: dict) -> dict:
+    """Supprime les informations sensibles (IBAN, email, téléphone, adresse) avant persistance."""
+    if not isinstance(detail, dict):
+        return {}
+    cleaned = dict(detail)
+    cleaned.pop("listeIban", None)
+    sub = cleaned.get("souscripteur")
+    if isinstance(sub, dict):
+        safe_sub = {}
+        for k in ("nom", "prenom", "civilite", "libelleCivilite"):
+            if k in sub and sub[k] is not None:
+                safe_sub[k] = sub[k]
+        cleaned["souscripteur"] = safe_sub
+    return cleaned
+
+
+def fetch_apicil_contract_bundle(
+    apicil_ctx: dict,
+    contrat_id: str,
+    list_item: dict | None = None,
+    timeout: int = 20,
+) -> dict:
+    """Récupère caractéristiques, indicateurs et historique complet des mouvements d'un contrat APICIL."""
+    session = apicil_ctx["session"]
+    cid = str(contrat_id).strip()
+
+    r_det = session.get(
+        f"{APICIL_HUB_BASE}/contrat/{cid}",
+        headers={"correlation": secrets.token_hex(8)},
+        timeout=timeout,
+    )
+    r_det.raise_for_status()
+    detail = _sanitize_apicil_detail(r_det.json() or {})
+
+    r_ind = session.get(
+        f"{APICIL_HUB_BASE}/contrat/{cid}/indicateurs",
+        headers={"correlation": secrets.token_hex(8)},
+        timeout=timeout,
+    )
+    r_ind.raise_for_status()
+    indicateurs = r_ind.json() or {}
+
+    r_mvs = session.get(
+        f"{APICIL_HUB_BASE}/contrat/{cid}/mouvements",
+        headers={"correlation": secrets.token_hex(8)},
+        timeout=timeout,
+    )
+    r_mvs.raise_for_status()
+    mouvements = r_mvs.json()
+    if not isinstance(mouvements, list):
+        mouvements = []
+
+    return {
+        "contratId": cid,
+        "list_item": dict(list_item or {}),
+        "detail": detail,
+        "indicateurs": indicateurs if isinstance(indicateurs, dict) else {},
+        "mouvements": mouvements,
+        "fetched_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+def _summarize_apicil_contract_movements(mouvements: list[dict]) -> dict[str, float]:
+    """Calcule un résumé rapide des versements, frais et intérêts APICIL pour l'affichage de sync."""
+    vb = 0.0
+    vn = 0.0
+    fe = 0.0
+    fg_uc = 0.0
+    fg_eur = 0.0
+    int_brut = 0.0
+    ps = 0.0
+
+    for mv in mouvements or []:
+        t_raw = str(mv.get("typeOperation") or mv.get("typeMouvement") or "").upper()
+        if "ENCOURS ANNUEL" in t_raw:
+            continue
+        amt = float(mv.get("montantOperation") or 0.0)
+        subs = mv.get("sousOperations") or []
+        if (
+            "VERSEMENT" in t_raw
+            or "SOUSCRIPTION" in t_raw
+            or "ADHESION" in t_raw
+            or "ADHÉSION" in t_raw
+            or ("TRANSFERT" in t_raw and "SORTANT" not in t_raw and amt > 0)
+        ):
+            gross = abs(amt)
+            fee = sum(
+                abs(float(so.get("montantOperation") or 0.0))
+                for so in subs
+                if "FRAIS" in str(so.get("typeOperation") or so.get("typeMouvement") or "").upper()
+            )
+            net_subs = [
+                float(so.get("montantOperation") or 0.0)
+                for so in subs
+                if "FRAIS" not in str(so.get("typeOperation") or so.get("typeMouvement") or "").upper()
+                and float(so.get("montantOperation") or 0.0) > 0
+            ]
+            net = sum(net_subs) if net_subs else max(gross - fee, 0.0)
+            if fee == 0.0 and gross > net > 0:
+                fee = gross - net
+            vb += gross
+            vn += net
+            fe += fee
+        elif "FRAIS" in t_raw and "GESTION" in t_raw:
+            if "EURO" in t_raw:
+                fg_eur += abs(amt)
+            else:
+                fg_uc += abs(amt)
+        elif "INTERET" in t_raw or "INTÉRÊT" in t_raw:
+            int_brut += amt
+        elif "PRELEVEMENT" in t_raw or "PRÉLÈVEMENT" in t_raw:
+            ps += abs(amt)
+
+    return {
+        "versements_bruts": round(vb, 2),
+        "versements_nets": round(vn, 2),
+        "frais_entree": round(fe, 2),
+        "frais_gestion_uc": round(fg_uc, 2),
+        "interets_fonds_euros_nets": round(int_brut - fg_eur - ps, 2),
+    }
+
+
+def fetch_and_save_apicil_operations(
+    apicil_username: str,
+    apicil_password: str,
+    otp: str | None = None,
+    remember_device: bool = True,
+    progress_callback=None,
+    output_dir: Path | None = None,
+    device_vault_path: Path = APICIL_DEVICE_VAULT_PATH,
+) -> dict:
+    """
+    Authentifie sur APICIL Hub, récupère tous les contrats actifs + indicateurs + mouvements
+    et sauvegarde atomiquement dans `00_Exports/04_Opérations/apicil_operations.json`.
+    """
+    apicil_ctx = authenticate_apicil(
+        apicil_username,
+        apicil_password,
+        otp=otp,
+        remember_device=remember_device,
+        device_vault_path=device_vault_path,
+    )
+    contracts = fetch_apicil_contracts_list(apicil_ctx)
+
+    target_dir = Path(output_dir) if output_dir else Path(DEFAULT_PDF_DIR)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target_path = target_dir / APICIL_OPERATIONS_FILENAME
+
+    bundles: list[dict] = []
+    synced: list[dict] = []
+    errors: list[dict] = []
+    total = len(contracts)
+
+    for idx, item in enumerate(contracts, start=1):
+        cid = str(item.get("contratId") or "").strip()
+        nom = str(item.get("nom") or "").strip()
+        prenom = str(item.get("prenom") or "").strip()
+        titulaire = " ".join(p for p in (nom, prenom) if p).strip()
+        if progress_callback:
+            progress_callback(idx, total, cid, titulaire)
+
+        try:
+            bundle = fetch_apicil_contract_bundle(apicil_ctx, cid, list_item=item)
+            bundles.append(bundle)
+            detail = bundle.get("detail") or {}
+            metrics = _summarize_apicil_contract_movements(bundle.get("mouvements") or [])
+            synced.append(
+                {
+                    "contrat_id": cid,
+                    "titulaire": titulaire,
+                    "produit": str(detail.get("nomContrat") or item.get("produit") or "").strip(),
+                    "type_produit": str(detail.get("typeProduit") or item.get("codeTypeProduit") or "").strip(),
+                    "nb_mouvements": len(bundle.get("mouvements") or []),
+                    **metrics,
+                }
+            )
+        except Exception as exc:
+            errors.append(
+                {
+                    "contrat_id": cid,
+                    "titulaire": titulaire,
+                    "error": str(exc),
+                }
+            )
+
+    payload = {
+        "schema_version": 1,
+        "source": "hub-stellium.avepargne.fr",
+        "fetched_at": datetime.now(timezone.utc).isoformat(),
+        "contracts_count": len(bundles),
+        "contracts": bundles,
+    }
+    tmp_path = target_path.with_suffix(".json.tmp")
+    tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp_path.replace(target_path)
+
+    return {
+        "total": total,
+        "synced": synced,
+        "errors": errors,
+        "operations_path": target_path,
+        "trusted_device_saved": bool(apicil_ctx.get("trusted_device_saved")),
+    }
+
+
+# =============================================================================
+# Suravenir Oriadys — Formulaire E-Signature (Investissement progressif IPRO1)
+# =============================================================================
+
+_ORIADYS_EFORM_CTX_CACHE: dict[tuple[str, str], tuple[float, dict]] = {}
+_ORIADYS_EFORM_CACHE_TTL_SECONDS = 420.0
+
+
+def authenticate_oriadys_eform(
+    username: str,
+    password: str,
+    timeout: int = 30,
+    force_refresh: bool = False,
+) -> dict:
+    """
+    Authentifie l'utilisateur sur Oriadys Suravenir pour le portlet Formulaire E-Signature
+    (`EFormPortlet`) et récupère le profil courtier + les jetons OAuth2 PKCE (`EFormPortlet`
+    et `LifeConsultationPortlet`).
+    """
+    clean_user = (username or "").strip()
+    pw_hash = hashlib.sha256((password or "").encode("utf-8")).hexdigest()
+    cache_key = (clean_user, pw_hash)
+    now_ts = time.monotonic()
+
+    if not force_refresh and cache_key in _ORIADYS_EFORM_CTX_CACHE:
+        cached_at, cached_ctx = _ORIADYS_EFORM_CTX_CACHE[cache_key]
+        if (now_ts - cached_at) < _ORIADYS_EFORM_CACHE_TTL_SECONDS:
+            return cached_ctx
+    elif force_refresh:
+        _ORIADYS_EFORM_CTX_CACHE.pop(cache_key, None)
+
+    sess, cc_html, _plid, _group_id = _oriadys_liferay_login(clean_user, password, timeout=timeout)
+    lp_lc = _oriadys_extract_portlet_params(
+        cc_html,
+        "com_arkea_suravenir_portal_common_life_consultation_LifeConsultationPortlet",
+    )
+
+    r_eform = sess.get(ORIADYS_EFORM_URL, timeout=timeout)
+    r_eform.raise_for_status()
+    lp_ef = _oriadys_extract_portlet_params(r_eform.text, ORIADYS_EFORM_PORTLET_ID)
+
+    portal_url = str(lp_ef.get("portalUrl") or lp_lc.get("portalUrl") or ORIADYS_BASE_URL).rstrip("/")
+    ef_client_id = str(lp_ef.get("clientId") or "id-1ab1b515-9380-7aaf-32e3-451be6b3c668")
+    lc_client_id = str(lp_lc.get("clientId") or "id-d0911cf6-926a-b386-9e52-995c71d5aa61")
+
+    access_token = _oriadys_oauth2_pkce_token(sess, portal_url, ef_client_id, timeout=timeout)
+    contract_access_token = _oriadys_oauth2_pkce_token(sess, portal_url, lc_client_id, timeout=timeout)
+
+    api_forms_url = str(lp_ef.get("apiFormsUrl") or "http://apiforms.s.arkea.com:8080/apiforms/api/v1").rstrip("/")
+    partner_code = str(lp_ef.get("partnerCode") or lp_ef.get("userPartnerCode") or "00344")
+    actor_number = str(lp_ef.get("actorNumber") or "").strip()
+    person_number = str(lp_ef.get("personNumber") or "").strip()
+    application_id = str(lp_ef.get("applicationId") or "PF").strip()
+    docusign_url = str(lp_ef.get("docusignUrl") or f"{portal_url}/suivi-des-demandes-e-formulaire#/suivi").strip()
+
+    broker: dict = {}
+    if person_number.isdigit():
+        r_broker = sess.post(
+            f"{portal_url}/o/arkea-rest-endpoint-person-management/v1.0/person-data-by-no-pse",
+            headers={
+                "Authorization": f"Bearer {access_token}",
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+                "Origin": portal_url,
+                "Referer": ORIADYS_EFORM_URL,
+            },
+            json={
+                "numeroPersonne": int(person_number),
+                "codeActeur": "CLIENT",
+                "lstTypeEnsembleDonnees": ["PERSONNE_REPRESENTANTS_LEGAUX"],
+            },
+            timeout=timeout,
+        )
+        _raise_oriadys_http_error(r_broker, "person-data-by-no-pse")
+        broker = (r_broker.json() or {}).get("person") or {}
+
+    ctx = {
+        "session": sess,
+        "access_token": access_token,
+        "contract_access_token": contract_access_token,
+        "portal_url": portal_url,
+        "api_forms_url": api_forms_url,
+        "partner_code": partner_code,
+        "actor_number": actor_number,
+        "person_number": person_number,
+        "application_id": application_id,
+        "docusign_url": docusign_url,
+        "broker": broker,
+        "username": clean_user,
+        "password": password,
+        "_cache_key": cache_key,
+    }
+    _ORIADYS_EFORM_CTX_CACHE[cache_key] = (time.monotonic(), ctx)
+    return ctx
+
+
+def _oriadys_eform_auth_headers(ctx: dict, token_override: str | None = None) -> dict:
+    tok = token_override or ctx["access_token"]
+    return {
+        "Authorization": f"Bearer {tok}",
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "Origin": ctx["portal_url"],
+        "Referer": ORIADYS_EFORM_URL,
+    }
+
+
+def _oriadys_eform_proxy_get(ctx: dict, resource_url: str, timeout: int = 20):
+    resp = ctx["session"].get(
+        f"{ctx['portal_url']}/o/arkea/rest",
+        params={"_targetUrl": resource_url},
+        headers={"Accept": "application/json", "Content-Type": "application/json", "Origin": ctx["portal_url"], "Referer": ORIADYS_EFORM_URL},
+        timeout=timeout,
+    )
+    if resp.status_code == 404:
+        return None
+    _raise_oriadys_http_error(resp, resource_url.split("/")[-1])
+    return resp.json()
+
+
+def _oriadys_eform_proxy_post(ctx: dict, resource_url: str, payload: dict, timeout: int = 25):
+    resp = ctx["session"].post(
+        f"{ctx['portal_url']}/o/arkea/rest",
+        params={"_targetUrl": resource_url},
+        headers=_oriadys_eform_auth_headers(ctx),
+        json=payload,
+        timeout=timeout,
+    )
+    _raise_oriadys_http_error(resp, resource_url.split("/")[-1], request_payload=payload)
+    return resp.json()
+
+
+def _oriadys_eform_broker_dict(
+    ctx: dict,
+    motif_code: str = "",
+    name_override: str | None = None,
+    no_pse: str = "",
+    numero_structure: str = "",
+    return_url_override: str | None = None,
+) -> dict:
+    broker = ctx.get("broker") or {}
+    telecoms = broker.get("telecomsContact") or {}
+    tels = ((telecoms.get("telephones") or {}).get("telephones")) or []
+    mob = next((str(t.get("number") or "") for t in tels if t.get("telephoneType") == "MOBILE"), "")
+    pro = next((str(t.get("number") or "") for t in tels if t.get("telephoneType") == "PROFESSIONAL"), "")
+    default_name = f"{broker.get('firstname') or ''} {broker.get('lastname') or ''}".strip()
+    return {
+        "codePartenaire": str(ctx["partner_code"]),
+        "email": str(telecoms.get("email") or ""),
+        "motifDemande": str(motif_code or ""),
+        "name": str(name_override or default_name),
+        "noPse": str(no_pse or ""),
+        "numeroActeur": str(ctx.get("actor_number") or ""),
+        "numeroStructure": str(numero_structure or ""),
+        "returnUrl": str(return_url_override or ctx.get("docusign_url") or ""),
+        "role": "COURTIER",
+        "telephonePortable": mob,
+        "telephoneProfessionnel": pro,
+    }
+
+
+def fetch_suravenir_eform_motifs(
+    username: str,
+    password: str,
+    form_type: str = "SE",
+    timeout: int = 20,
+) -> list[dict]:
+    """Liste les motifs disponibles dans Oriadys Formulaire E-Signature (ex: `IPRO1`)."""
+    ctx = authenticate_oriadys_eform(username, password, timeout=timeout)
+    target = f"{ctx['api_forms_url']}/gesparam/partnerMotif/{ctx['partner_code']}/{form_type}"
+    data = _oriadys_eform_proxy_get(ctx, target, timeout=timeout)
+    return data if isinstance(data, list) else []
+
+
+def fetch_suravenir_eform_context(
+    username: str,
+    password: str,
+    contract_reference: str,
+    timeout: int = 25,
+) -> dict:
+    """
+    Charge le contexte complet Formulaire E-Signature Suravenir pour un contrat donné :
+    conformité client, coordonnées du contrat, date d'ouverture et raison sociale courtier.
+    """
+    ref_clean = str(contract_reference or "").strip()
+    if not ref_clean:
+        raise ValueError("La référence du contrat Suravenir est requise.")
+
+    ctx = authenticate_oriadys_eform(username, password, timeout=timeout)
+    ref_enc = urllib.parse.quote(ref_clean, safe="")
+
+    # 1. Résoudre externalPersonId via contract-details (token LifeConsultationPortlet)
+    r_cd = ctx["session"].get(
+        f"{ctx['portal_url']}/o/arkea-rest-endpoint-contract-life/v1.0/contract-details/{ref_enc}",
+        headers=_oriadys_eform_auth_headers(ctx, token_override=ctx["contract_access_token"]),
+        params={"partnerCode": ctx["partner_code"]},
+        timeout=timeout,
+    )
+    if r_cd.status_code in (401, 403):
+        ctx = authenticate_oriadys_eform(username, password, timeout=timeout, force_refresh=True)
+        r_cd = ctx["session"].get(
+            f"{ctx['portal_url']}/o/arkea-rest-endpoint-contract-life/v1.0/contract-details/{ref_enc}",
+            headers=_oriadys_eform_auth_headers(ctx, token_override=ctx["contract_access_token"]),
+            params={"partnerCode": ctx["partner_code"]},
+            timeout=timeout,
+        )
+    _raise_oriadys_http_error(r_cd, "contract-details")
+    cd_data = r_cd.json() or {}
+    ext_id = ""
+    for part in (cd_data.get("contractParticipants") or []):
+        if part.get("externalPersonId"):
+            ext_id = str(part["externalPersonId"]).strip()
+            break
+    if not ext_id:
+        raise RuntimeError(f"Souscripteur (`externalPersonId`) introuvable pour '{ref_clean}'.")
+
+    # 2. Récupérer raisonSocialeActeur via person-domain/search-common-person
+    ext_padded = ext_id.zfill(25)[-25:]
+    r_pd = ctx["session"].post(
+        f"{ctx['portal_url']}/o/arkea-rest-endpoint-person-domain/v1.0/person-domain/search-common-person",
+        headers=_oriadys_eform_auth_headers(ctx),
+        json={
+            "codePartenaire": ctx["partner_code"],
+            "identifiantPersonneExterne": ext_padded,
+            "typeRecherche": "BASE_CLIENT",
+        },
+        timeout=timeout,
+    )
+    _raise_oriadys_http_error(r_pd, "search-common-person")
+    pd_list = (r_pd.json() or {}).get("listeDonneesPersonne") or []
+    person_domain = pd_list[0] if pd_list else {}
+    raison_sociale = str(person_domain.get("raisonSocialeActeur") or "").strip()
+
+    # 3. Liste des contrats E-Form pour récupérer nomContrat + souscriptionDate
+    r_ctrs = ctx["session"].get(
+        f"{ctx['portal_url']}/o/arkea-rest-endpoint-contract/v1.0/get-list-contracts",
+        headers=_oriadys_eform_auth_headers(ctx),
+        params={
+            "partnerCode": ctx["partner_code"],
+            "applicationId": ctx["application_id"],
+            "externalPersonId": ext_id,
+        },
+        timeout=timeout,
+    )
+    _raise_oriadys_http_error(r_ctrs, "get-list-contracts")
+    ctrs = r_ctrs.json() if isinstance(r_ctrs.json(), list) else []
+    digits_target = re.sub(r"\D", "", ref_clean)
+    matched_ctr = None
+    for c in ctrs:
+        ext_cid = str(c.get("externalContractId") or "").strip()
+        if ext_cid == ref_clean or (digits_target and re.sub(r"\D", "", ext_cid) == digits_target):
+            matched_ctr = c
+            break
+    if not matched_ctr:
+        matched_ctr = {
+            "externalContractId": ref_clean,
+            "longLabelProduct": str(((cd_data.get("product") or {}).get("productLabel")) or "").strip(),
+            "souscriptionDate": None,
+        }
+
+    raw_sub_date = matched_ctr.get("souscriptionDate")
+    date_ouverture_fr = ""
+    if raw_sub_date:
+        ts_sub = str(raw_sub_date).split("T")[0]
+        m_dt = re.match(r"^(\d{4})-(\d{2})-(\d{2})$", ts_sub)
+        if m_dt:
+            date_ouverture_fr = f"{m_dt.group(3)}/{m_dt.group(2)}/{m_dt.group(1)}"
+
+    # 4. Vérification conformité & DTO client via POST /client/
+    broker_req = _oriadys_eform_broker_dict(ctx)
+    client_dto = _oriadys_eform_proxy_post(
+        ctx,
+        f"{ctx['api_forms_url']}/client/",
+        {"courtier": broker_req, "idtPseExtClient": ext_id},
+        timeout=timeout,
+    ) or {}
+
+    return_url = f"{ctx['portal_url']}/suivi-des-demandes-e-formulaire#/suivi"
+    return {
+        "contract_reference": str(matched_ctr.get("externalContractId") or ref_clean).strip(),
+        "product_label": str(matched_ctr.get("longLabelProduct") or "").strip(),
+        "souscription_date": date_ouverture_fr,
+        "external_person_id": str(client_dto.get("id") or ext_id),
+        "raison_sociale_acteur": raison_sociale,
+        "is_compliant": bool(client_dto.get("isCompliant")),
+        "compliance_messages": list(client_dto.get("complianceMessages") or []),
+        "return_url": return_url,
+        "client_summary": {
+            "civilite": client_dto.get("civilite"),
+            "name": client_dto.get("name"),
+            "lastName": client_dto.get("lastName"),
+            "ville": client_dto.get("ville"),
+        },
+        "_internal": {
+            "ctx": ctx,
+            "client_dto": client_dto,
+        },
+    }
+
+
+def create_suravenir_eform_envelope(
+    username: str,
+    password: str,
+    contract_reference: str,
+    motif_code: str = "IPRO1",
+    dry_run: bool = True,
+    progress_callback=None,
+    timeout: int = 30,
+) -> dict:
+    """
+    Crée l'enveloppe DocuSign sur Oriadys Formulaire E-Signature (`POST /signer/docusign`)
+    pour le motif donné (par défaut `IPRO1` = Investissement progressif).
+    Si `dry_run=True`, vérifie la conformité et construit l'aperçu sans créer d'enveloppe.
+    """
+    def _notify(step: int, total: int, msg: str):
+        if progress_callback:
+            progress_callback(step, total, msg)
+
+    _notify(1, 3, "Authentification et chargement du dossier E-Formulaire Suravenir...")
+    ef_ctx = fetch_suravenir_eform_context(username, password, contract_reference, timeout=timeout)
+
+    if not ef_ctx["is_compliant"]:
+        msgs = "; ".join(str(m) for m in (ef_ctx.get("compliance_messages") or [])) or "Client non conforme dans Oriadys"
+        raise ValueError(f"Dossier client non éligible au Formulaire E-Signature Suravenir : {msgs}")
+
+    _notify(2, 3, "Préparation de la demande Investissement progressif (IPRO1)...")
+    internal = ef_ctx["_internal"]
+    ctx = internal["ctx"]
+    client_dto = json.loads(json.dumps(internal["client_dto"]))
+    client_dto["role"] = "CLIENT1"
+
+    return_url = ef_ctx["return_url"]
+    base_courtier = dict(client_dto.get("courtier") or _oriadys_eform_broker_dict(ctx))
+    courtier_payload = {
+        **base_courtier,
+        "name": ef_ctx["raison_sociale_acteur"] or base_courtier.get("name") or "",
+        "motifDemande": str(motif_code or "IPRO1").strip(),
+        "returnUrl": return_url,
+        "telephonePortable": base_courtier.get("telephonePortable") or "",
+        "telephoneProfessionnel": base_courtier.get("telephoneProfessionnel") or "",
+    }
+    if isinstance(client_dto.get("courtier"), dict):
+        client_dto["courtier"]["returnUrl"] = return_url
+
+    contrat_payload = {
+        "nomContrat": ef_ctx["product_label"],
+        "numeroContrat": ef_ctx["contract_reference"],
+        "dateOuvertureContrat": ef_ctx["souscription_date"],
+    }
+    envelope_payload = {
+        "clientList": [client_dto],
+        "courtier": courtier_payload,
+        "contrat": contrat_payload,
+    }
+
+    safe_preview = {
+        "motifDemande": courtier_payload["motifDemande"],
+        "courtier_name": courtier_payload["name"],
+        "codePartenaire": courtier_payload.get("codePartenaire"),
+        "numeroActeur": courtier_payload.get("numeroActeur"),
+        "returnUrl": return_url,
+        "contrat": contrat_payload,
+        "client": {
+            "id": ef_ctx["external_person_id"],
+            "role": client_dto["role"],
+            "isCompliant": ef_ctx["is_compliant"],
+            **ef_ctx["client_summary"],
+        },
+    }
+
+    if dry_run:
+        _notify(3, 3, "Mode vérification (dry-run) terminé sans création d'enveloppe DocuSign.")
+        return {
+            "created": False,
+            "dry_run": True,
+            "motif_code": courtier_payload["motifDemande"],
+            "contract_reference": ef_ctx["contract_reference"],
+            "product_label": ef_ctx["product_label"],
+            "souscription_date": ef_ctx["souscription_date"],
+            "is_compliant": ef_ctx["is_compliant"],
+            "payload_preview": safe_preview,
+            "eform_url": ORIADYS_EFORM_URL,
+        }
+
+    _notify(3, 3, "Génération du formulaire DocuSign Suravenir...")
+    resp_data = _oriadys_eform_proxy_post(
+        ctx,
+        f"{ctx['api_forms_url']}/signer/docusign",
+        envelope_payload,
+        timeout=timeout,
+    )
+    envelope_uri = ""
+    envelope_id = ""
+    if isinstance(resp_data, dict):
+        envelope_uri = str(resp_data.get("uri") or resp_data.get("url") or "").strip()
+        envelope_id = str(resp_data.get("envelopeId") or resp_data.get("identifiantEnveloppe") or "").strip()
+    elif isinstance(resp_data, str):
+        envelope_uri = resp_data.strip()
+
+    return {
+        "created": True,
+        "dry_run": False,
+        "motif_code": courtier_payload["motifDemande"],
+        "contract_reference": ef_ctx["contract_reference"],
+        "product_label": ef_ctx["product_label"],
+        "souscription_date": ef_ctx["souscription_date"],
+        "is_compliant": ef_ctx["is_compliant"],
+        "envelope_uri": envelope_uri,
+        "envelope_id": envelope_id,
+        "raw_response": resp_data,
+        "eform_url": ORIADYS_EFORM_URL,
+    }
+
+
+def fetch_suravenir_eform_followups(
+    username: str,
+    password: str,
+    form_type: str = "SE",
+    contract_reference: str | None = None,
+    motif_filter: str | None = None,
+    timeout: int = 20,
+) -> list[dict]:
+    """Récupère l'historique des demandes Formulaire E-Signature Suravenir."""
+    ctx = authenticate_oriadys_eform(username, password, timeout=timeout)
+    target = (
+        f"{ctx['api_forms_url']}/historisation/getDemandesNonPageable/"
+        f"{ctx['partner_code']}/{ctx['actor_number']}/{ctx['person_number']}/{form_type}"
+    )
+    raw_items = _oriadys_eform_proxy_get(ctx, target, timeout=timeout)
+    if not isinstance(raw_items, list):
+        return []
+
+    contract_digits = re.sub(r"\D", "", contract_reference or "")
+    motif_low = (motif_filter or "").strip().lower()
+
+    results: list[dict] = []
+    for item in raw_items:
+        h = (item or {}).get("historisationDTO") or {}
+        clients = (item or {}).get("demandeClientDTO") or []
+        first_cli = clients[0] if clients else {}
+        ctr_str = " ".join(str(h.get("identifiantContratExterne") or "").split())
+        motif_str = str(h.get("motifDemande") or "").strip()
+
+        if contract_digits and re.sub(r"\D", "", ctr_str) != contract_digits:
+            continue
+        if motif_low and motif_low not in motif_str.lower():
+            continue
+
+        results.append(
+            {
+                "identifiant_demande": h.get("identifiantDemande"),
+                "envelope_id": str(h.get("identifiantEnveloppe") or "").strip(),
+                "date_demande": str(h.get("dateDemande") or "")[:10],
+                "timestamp": str(h.get("timestamp") or "")[:19].replace("T", " "),
+                "motif": motif_str,
+                "contrat": ctr_str,
+                "statut": str(h.get("codeStatut") or "").strip(),
+                "client_nom": str(first_cli.get("nomComplet") or "").strip(),
+                "external_person_id": str(first_cli.get("identifiantPersonneExterne") or "").strip(),
+                "partner_code": str(h.get("codePartenaire") or ctx["partner_code"]).strip(),
+            }
+        )
+    return results
+
+
+def get_suravenir_eform_envelope_url(
+    username: str,
+    password: str,
+    envelope_id: str,
+    external_person_id: str,
+    motif_code: str = "IPRO1",
+    partner_code: str | None = None,
+    timeout: int = 20,
+) -> str:
+    """Régénère l'URL DocuSign d'une demande E-Formulaire existante."""
+    ctx = authenticate_oriadys_eform(username, password, timeout=timeout)
+    pcode = str(partner_code or ctx["partner_code"]).strip()
+    ext_padded = str(external_person_id or "").strip().zfill(25)[-25:]
+
+    r_pd = ctx["session"].post(
+        f"{ctx['portal_url']}/o/arkea-rest-endpoint-person-domain/v1.0/person-domain/search-common-person",
+        headers=_oriadys_eform_auth_headers(ctx),
+        json={
+            "codePartenaire": pcode,
+            "identifiantPersonneExterne": ext_padded,
+            "typeRecherche": "BASE_CLIENT",
+        },
+        timeout=timeout,
+    )
+    _raise_oriadys_http_error(r_pd, "search-common-person")
+    pd_list = (r_pd.json() or {}).get("listeDonneesPersonne") or []
+    person_domain = pd_list[0] if pd_list else {}
+
+    no_pse = str(person_domain.get("numeroPersonne") or "")
+    structure = str(((person_domain.get("acteur") or {}).get("structure")) or "")
+    return_url = f"{ctx['portal_url']}/suivi-des-demandes-e-formulaire#/suivi"
+
+    courtier_payload = _oriadys_eform_broker_dict(
+        ctx,
+        motif_code=motif_code,
+        no_pse=no_pse,
+        numero_structure=structure,
+        return_url_override=return_url,
+    )
+    resp = _oriadys_eform_proxy_post(
+        ctx,
+        f"{ctx['api_forms_url']}/signer/docusign/getEnvelopeURL/{str(envelope_id).strip()}",
+        courtier_payload,
+        timeout=timeout,
+    )
+    if isinstance(resp, str):
+        return resp.strip()
+    if isinstance(resp, dict):
+        return str(resp.get("uri") or resp.get("url") or "").strip()
+    return ""
+
+
+
+
+
+
+

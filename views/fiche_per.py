@@ -15,12 +15,15 @@ from pathlib import Path
 
 import PyPDF2
 from pdfrw import PdfDict, PdfName, PdfObject, PdfReader, PdfString, PdfWriter
+from config import FONDS_CATALOGUE_FILE, MANDATAIRE_FILE, REAL_DATA_FONDS_PATH
+from gemini_secret import load_gemini_api_key
+from suravenir_arbitrage_ui import render_suravenir_arbitrage_section
 
 BASE_DIR = Path(__file__).resolve().parents[1]
 TEMPLATE_PATH = BASE_DIR / "pdf" / "PER" / "Fiche Conseil Vierge Courtage PPv3.pdf"
-MANDATAIRE_PATH = BASE_DIR / "defaults" / "mandataire.json"
-CATALOGUE_PATH = BASE_DIR / "defaults" / "fonds_catalogue.json"
-TOP_FUNDS_PATH = BASE_DIR / "00_Exports" / "3_Fonds" / "Export_Top_10_test.csv"
+MANDATAIRE_PATH = MANDATAIRE_FILE
+CATALOGUE_PATH = FONDS_CATALOGUE_FILE
+TOP_FUNDS_PATH = Path(REAL_DATA_FONDS_PATH) / "Export_Top_10_test.csv"
 HORIZON_RETIREMENT_VALUE = "/5"
 PROFILE_BALANCED_VALUE = "/3"
 OBJECTIVE_FIELD_MAP = {
@@ -627,7 +630,10 @@ def main():
 
     df_contrat_selected = ss["df_contrat_selected"]
     contrat_enveloppe = df_contrat_selected["Enveloppe"].iloc[0] if "Enveloppe" in df_contrat_selected.columns else ""
-    if contrat_enveloppe != "PER":
+    is_per_contract = "PER" in str(contrat_enveloppe).upper()
+    if not is_per_contract and "Contrat" in df_contrat_selected.columns:
+        is_per_contract = "PER" in str(df_contrat_selected["Contrat"].iloc[0]).upper()
+    if not is_per_contract:
         st.warning("La fiche PER est reservee aux contrats PER. Le contrat selectionne n'est pas un PER.")
         return
 
@@ -926,46 +932,55 @@ def main():
 
     with tab_pdf:
         pdf_file = st.file_uploader("PDF arbitrage", type=["pdf"], key="arbitrage_pdf")
-        with st.expander("Extraction d'arbitrage (Gemini)"):
-            model_options = ss.get("gemini_models") or [
-                "gemini-2.5-pro",
-                "gemini-2.5-flash",
-                "gemini-1.5-pro",
-                "gemini-1.5-flash",
-            ]
-            default_model = "gemini-2.5-flash"
-            default_index = model_options.index(default_model) if default_model in model_options else 0
-            col_key, col_model = st.columns([2, 2])
-            with col_key:
-                api_key = st.text_input("Cle API Gemini", type="password")
-            with col_model:
-                model_name = st.selectbox("Modele Gemini", options=model_options, index=default_index)
-            col_list, col_extract = st.columns([1, 1])
-            with col_list:
-                list_models = st.button("Lister les modeles")
-            with col_extract:
-                extract_arbitrage = st.button("Extraire l'arbitrage")
-            if list_models:
-                if not api_key:
-                    st.warning("Cle API requise.")
-                else:
-                    try:
-                        models = _list_gemini_models(api_key)
-                        ss["gemini_models"] = models
-                    except Exception as exc:
-                        st.error(str(exc))
-            if extract_arbitrage:
-                if not api_key or not pdf_file:
-                    st.warning("Cle API et PDF requis.")
-                else:
-                    try:
-                        data = _call_gemini_extract(pdf_file.getvalue(), api_key, model_name=model_name)
-                        ss["arbitrage_extraction"] = data
-                        st.success("Extraction terminee.")
-                    except Exception as exc:
-                        st.error(str(exc))
-            if "arbitrage_extraction" in ss:
-                st.json(ss["arbitrage_extraction"], expanded=False)
+        saved_api_key = load_gemini_api_key()
+        st.subheader("Extraction d'arbitrage (Gemini)")
+        model_options = ss.get("gemini_models") or [
+            "gemini-2.5-pro",
+            "gemini-2.5-flash",
+            "gemini-1.5-pro",
+            "gemini-1.5-flash",
+        ]
+        default_model = "gemini-2.5-flash"
+        default_index = model_options.index(default_model) if default_model in model_options else 0
+        if saved_api_key:
+            st.success("Cle Gemini disponible depuis le coffre local chiffre.")
+        else:
+            st.info("Aucune cle Gemini enregistree. Ouvrez la page PARAMETRES -> Cle Gemini.")
+
+        col_hint, col_model = st.columns([2, 2])
+        with col_hint:
+            st.caption("La cle se gere dans la page dediee 'Cle Gemini' du menu PARAMETRES.")
+        with col_model:
+            model_name = st.selectbox("Modele Gemini", options=model_options, index=default_index)
+
+        effective_api_key = saved_api_key.strip()
+
+        col_list, col_extract = st.columns([1, 1])
+        with col_list:
+            list_models = st.button("Lister les modeles")
+        with col_extract:
+            extract_arbitrage = st.button("Extraire l'arbitrage")
+        if list_models:
+            if not effective_api_key:
+                st.warning("Cle API requise.")
+            else:
+                try:
+                    models = _list_gemini_models(effective_api_key)
+                    ss["gemini_models"] = models
+                except Exception as exc:
+                    st.error(str(exc))
+        if extract_arbitrage:
+            if not effective_api_key or not pdf_file:
+                st.warning("Cle API et PDF requis.")
+            else:
+                try:
+                    data = _call_gemini_extract(pdf_file.getvalue(), effective_api_key, model_name=model_name)
+                    ss["arbitrage_extraction"] = data
+                    st.success("Extraction terminee.")
+                except Exception as exc:
+                    st.error(str(exc))
+        if "arbitrage_extraction" in ss:
+            st.json(ss["arbitrage_extraction"], expanded=False)
     montant_operation = ""
     periodicite = ""
 
@@ -1026,57 +1041,107 @@ def main():
 
     if not TEMPLATE_PATH.exists():
         st.error("Le fichier PDF modele est introuvable. Verifiez le chemin pdf/PER/Fiche Conseil Vierge Courtage PPv3.pdf.")
-        return
+    else:
+        contract_value = ""
+        contract_index = None
+        for idx, (label, value) in enumerate(contract_options):
+            if label == contrat_select_label:
+                contract_value = value
+                contract_index = idx
+                break
 
-    contract_value = ""
-    contract_index = None
-    for idx, (label, value) in enumerate(contract_options):
-        if label == contrat_select_label:
-            contract_value = value
-            contract_index = idx
-            break
+        form_fields = {
+            "invest1": invest1,
+            "numcontrat": numcontrat,
+            "compagnie": compagnie,
+            "nomcslt": nomcslt,
+            "prenomcslt": prenomcslt,
+            "raisonsociale": raisonsociale,
+            "Text1": envelope_text,
+            "Text2": contract_text,
+            "Text3": allocation_text,
+            "Text4": "",
+        }
 
-    form_fields = {
-        "invest1": invest1,
-        "numcontrat": numcontrat,
-        "compagnie": compagnie,
-        "nomcslt": nomcslt,
-        "prenomcslt": prenomcslt,
-        "raisonsociale": raisonsociale,
-        "Text1": envelope_text,
-        "Text2": contract_text,
-        "Text3": allocation_text,
-        "Text4": "",
-    }
+        for objective in objectives:
+            field_name = OBJECTIVE_FIELD_MAP.get(objective)
+            if field_name:
+                form_fields[field_name] = "/1"
 
-    for objective in objectives:
-        field_name = OBJECTIVE_FIELD_MAP.get(objective)
-        if field_name:
-            form_fields[field_name] = "/1"
+        if contract_value:
+            form_fields["nomcontrat"] = contract_value
 
-    if contract_value:
-        form_fields["nomcontrat"] = contract_value
+        if st.button("Generer la fiche PER"):
+            profile_value = {
+                "Securise": "/1",
+                "Prudent": "/2",
+                "Equilibre": PROFILE_BALANCED_VALUE,
+                "Dynamique": "/4",
+            }.get(profile_choice, PROFILE_BALANCED_VALUE)
+            choice_indices = {"nomcontrat": contract_index} if contract_index is not None else None
+            pdf_bytes = _fill_pdf(
+                form_fields,
+                horizon_value=HORIZON_RETIREMENT_VALUE,
+                profile_value=profile_value,
+                choice_indices=choice_indices,
+            )
+            st.download_button(
+                label="Telecharger la fiche PER remplie",
+                data=pdf_bytes,
+                file_name=f"Fiche_PER_{investor_file_label}_{numcontrat or 'contrat'}.pdf",
+                mime="application/pdf"
+            )
 
-    if st.button("Generer la fiche PER"):
-        profile_value = {
-            "Securise": "/1",
-            "Prudent": "/2",
-            "Equilibre": PROFILE_BALANCED_VALUE,
-            "Dynamique": "/4",
-        }.get(profile_choice, PROFILE_BALANCED_VALUE)
-        choice_indices = {"nomcontrat": contract_index} if contract_index is not None else None
-        pdf_bytes = _fill_pdf(
-            form_fields,
-            horizon_value=HORIZON_RETIREMENT_VALUE,
-            profile_value=profile_value,
-            choice_indices=choice_indices,
-        )
-        st.download_button(
-            label="Telecharger la fiche PER remplie",
-            data=pdf_bytes,
-            file_name=f"Fiche_PER_{investor_file_label}_{numcontrat or 'contrat'}.pdf",
-            mime="application/pdf"
-        )
+    # Préparation et sauvegarde EN ATTENTE sur Oriadys Suravenir
+    type_by_isin: dict[str, str] = {}
+    df_alloc_src = ss.get("df_allocations_client", pd.DataFrame())
+    if isinstance(df_alloc_src, pd.DataFrame) and not df_alloc_src.empty and "Code ISIN" in df_alloc_src.columns:
+        for _, r_alloc in df_alloc_src.iterrows():
+            k_isin = str(r_alloc.get("Code ISIN") or "").strip().upper()
+            if k_isin and k_isin not in type_by_isin:
+                type_by_isin[k_isin] = str(r_alloc.get("Type") or "").strip()
+
+    sura_desinvest = [
+        {
+            "isin": str(r.get("Code ISIN") or "").strip().upper(),
+            "nom": str(r.get("Support") or "").strip(),
+            "type": type_by_isin.get(str(r.get("Code ISIN") or "").strip().upper(), ""),
+            "pourcentage": float(r.get("Desinvest %") or 0.0),
+        }
+        for r in desinvest_rows
+        if float(r.get("Desinvest %") or 0.0) > 0
+    ]
+    sura_reinvest = [
+        {
+            "isin": str(r.get("Code ISIN") or "").strip().upper(),
+            "nom": str(r.get("Support") or "").strip(),
+            "type": type_by_isin.get(str(r.get("Code ISIN") or "").strip().upper(), ""),
+            "pourcentage": float(r.get("Invest %") or 0.0),
+        }
+        for r in invest_rows
+        if float(r.get("Invest %") or 0.0) > 0
+    ]
+    numero_contrat_oriadys = str(
+        df_contrat_selected["Identifiant du contrat"].iloc[0]
+        if "Identifiant du contrat" in df_contrat_selected.columns
+        and str(df_contrat_selected["Identifiant du contrat"].iloc[0] or "").strip() not in ("", "nan", "None")
+        else numcontrat
+    ).strip()
+    can_submit_sura = (
+        operation_type == "Arbitrage"
+        and bool(sura_desinvest)
+        and bool(sura_reinvest)
+        and abs(sum(r["pourcentage"] for r in sura_reinvest) - 100.0) <= 0.05
+    )
+    render_suravenir_arbitrage_section(
+        contract_key=f"fiche_per::{numero_contrat_oriadys}",
+        numero_contrat=numero_contrat_oriadys,
+        partenaire_nom=compagnie,
+        desinvest_payload=sura_desinvest,
+        reinvest_payload=sura_reinvest,
+        can_submit=can_submit_sura,
+        key_prefix="fiche_per",
+    )
 
 
 if __name__ == "__main__":

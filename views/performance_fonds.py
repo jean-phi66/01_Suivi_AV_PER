@@ -9,10 +9,12 @@ import glob
 from scipy.optimize import minimize
 from scipy.interpolate import make_interp_spline, splprep, splev
 
+from config import REAL_DATA_FONDS_PATH
+
 st.title("📈 Performance historique des fonds")
 
 # Répertoire des fichiers de performance
-fonds_dir = "/Users/jean-philippenavarro/Documents/10_CGP/20_Outils - Simulateurs/01_Suivi_AV_PER/00_Exports/3_Fonds"
+fonds_dir = REAL_DATA_FONDS_PATH
 
 # Chercher tous les fichiers CSV qui contiennent "Top" dans leur nom
 try:

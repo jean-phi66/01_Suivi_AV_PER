@@ -1,9 +1,16 @@
 streamlit>=1.32.0
 pandas>=2.1.0
 numpy>=1.26.0
-plotly>=5.18.0
-kaleido==0.2.1
+plotly>=6.1.1
+kaleido==0.2.1; sys_platform != "win32"
+kaleido>=1.0.0; sys_platform == "win32"
 fpdf2>=2.7.8
 PyPDF2>=3.0.1
+pypdf>=4.0.0
 pdfrw>=0.4
 requests>=2.31.0
+cryptography>=43.0.0
+python-pptx>=1.0.0
+xlsxwriter>=3.2.0
+scipy>=1.11.0
+pillow>=10.0.0

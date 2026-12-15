@@ -6,8 +6,9 @@ import plotly.express as px
 
 import os
 
+from config import REAL_DATA_OLD_PATH
 
-base_path = './00_Exports/old/'
+base_path = REAL_DATA_OLD_PATH
 all_files = os.listdir(base_path)
 csv_files_history = list(filter(lambda f: f.endswith('.csv'), all_files))
 #filename_contrats = base_path + csv_files_contrats[0]

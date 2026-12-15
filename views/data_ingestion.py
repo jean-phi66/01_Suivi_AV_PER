@@ -1,67 +1,22 @@
 import streamlit as st
 from streamlit import session_state as ss
 
-import os
-import sys
 import pandas as pd
-from config import DEMO_MODE, DEMO_DATA_CONTRATS_FILE, DEMO_DATA_ALLOCATIONS_FILE, REAL_DATA_CONTRATS_PATH, REAL_DATA_ALLOCATIONS_PATH
 
-
-def detect_export_outliers(df_base: pd.DataFrame, seuil_filtrage_val: float = 0.25, seuil_filtrage_vn: float = 0.05):
-    """Identifie les exports aberrants (variations anormales) et retourne un résumé et le détail."""
-    exclusions_resume = []
-    exclusions_details = []
-
-    required_cols = {'Date export', 'Valorisation', 'Montant total des versements nets'}
-    if df_base.empty or not required_cols.issubset(df_base.columns):
-        return exclusions_resume, exclusions_details
-
-    df_temp = df_base[df_base['Date export'].notna()].copy()
-    if df_temp.empty:
-        return exclusions_resume, exclusions_details
-
-    export_test = df_temp.groupby('Date export').agg({
-        'Valorisation': 'sum',
-        'Montant total des versements nets': 'sum'
-    }).reset_index().sort_values('Date export')
-
-    for idx in range(1, len(export_test)):
-        val_actuelle = export_test.iloc[idx]['Valorisation']
-        val_precedente = export_test.iloc[idx-1]['Valorisation']
-        vn_actuel = export_test.iloc[idx]['Montant total des versements nets']
-        vn_precedent = export_test.iloc[idx-1]['Montant total des versements nets']
-
-        exclure = False
-        raison = []
-
-        if val_precedente > 0:
-            variation_val = abs((val_actuelle - val_precedente) / val_precedente)
-            if variation_val > seuil_filtrage_val:
-                exclure = True
-                raison.append(f"Variation valorisation: {variation_val*100:.1f}%")
-
-        if vn_precedent > 0:
-            variation_vn = (vn_actuel - vn_precedent) / vn_precedent
-            if variation_vn < -seuil_filtrage_vn:
-                exclure = True
-                raison.append(f"Versements nets en baisse: {variation_vn*100:.1f}%")
-
-        if exclure:
-            date_export = export_test.iloc[idx]['Date export']
-            exclusions_resume.append({
-                'date': date_export,
-                'raison': ' | '.join(raison)
-            })
-            exclusions_details.append({
-                'Date export': date_export,
-                'Val précédente': val_precedente,
-                'Val actuelle (exclue)': val_actuelle,
-                'VN précédent': vn_precedent,
-                'VN actuel': vn_actuel,
-                'Raison': ' | '.join(raison)
-            })
-
-    return exclusions_resume, exclusions_details
+from config import DEMO_MODE
+from data_loader import (
+    build_contrats_upd,
+    detect_export_outliers,
+    filter_dataset_by_holders,
+    load_allocations_df,
+    load_contract_filter_presets,
+    load_contrats_df,
+    load_historical_contracts,
+    load_suivi_dataset,
+    normalize_contract_number,
+    save_contract_filter_presets,
+    to_numeric_amount,
+)
 
 # Afficher le statut du mode démo
 if DEMO_MODE:
@@ -70,200 +25,191 @@ if DEMO_MODE:
 import_data_checkbox = st.checkbox("Importer données", value=False)
 
 if import_data_checkbox:
-    filename_contrats = st.file_uploader(
-        "Données des contrats", type={"csv"})
-    filename_allocations = st.file_uploader(
-        "Données détaillées", type={"csv"})
+    filename_contrats = st.file_uploader("Données des contrats", type={"csv"})
+    filename_allocations = st.file_uploader("Données détaillées", type={"csv"})
+
+    df_contrats, nb_imput_bruts_courant, details_courant = load_contrats_df(filename_contrats)
+    df_allocations, df_summary_allocations = load_allocations_df(filename_allocations)
+    df_contrats_upd = (
+        build_contrats_upd(df_contrats, df_summary_allocations)
+        if filename_contrats is not None and filename_allocations is not None
+        else pd.DataFrame()
+    )
+    hist = load_historical_contracts()
+    dataset = {
+        "df_contrats_raw": df_contrats,
+        "df_allocations_raw": df_allocations,
+        "df_summary_allocations_raw": df_summary_allocations,
+        "df_contrats_upd_raw": df_contrats_upd,
+        "df_portfolio": pd.DataFrame(),
+        "df_contrat_agg_raw_all": hist["df_contrat_agg"],
+        "df_contrat_agg_filtered_all": hist["df_contrat_agg_filtered"],
+        "export_exclusion_dates": hist["export_exclusion_dates"],
+        "export_exclusion_details": hist["export_exclusion_details"],
+        "nb_imput_bruts_courant": nb_imput_bruts_courant,
+        "nb_imput_bruts_historique": hist["nb_imput_bruts_historique"],
+        "imput_bruts_details": details_courant + hist["imput_bruts_details"],
+    }
 else:
-    if DEMO_MODE:
-        # Mode démo : utiliser les fichiers de démo
-        filename_contrats = DEMO_DATA_CONTRATS_FILE
-        filename_allocations = DEMO_DATA_ALLOCATIONS_FILE
-    else:
-        # Mode normal : utiliser les dossiers réels
-        base_path = REAL_DATA_CONTRATS_PATH
-        all_files = os.listdir(base_path)
-        csv_files_contrats = list(filter(lambda f: f.endswith('.csv'), all_files))
-        filename_contrats = base_path + csv_files_contrats[0]
+    dataset = load_suivi_dataset(demo_mode=DEMO_MODE)
 
-        base_path = REAL_DATA_ALLOCATIONS_PATH
-        all_files = os.listdir(base_path)
-        csv_files_contrats = list(filter(lambda f: f.endswith('.csv'), all_files))
-        filename_allocations = base_path + csv_files_contrats[0]
+df_contrats = dataset["df_contrats_raw"]
+df_allocations = dataset["df_allocations_raw"]
+df_contrats_upd = dataset["df_contrats_upd_raw"]
+df_summary_allocations = dataset["df_summary_allocations_raw"]
+df_portfolio = dataset["df_portfolio"]
+df_contrat_agg = dataset["df_contrat_agg_raw_all"]
+df_contrat_agg_filtered = dataset["df_contrat_agg_filtered_all"]
+exports_a_exclure_resume = dataset["export_exclusion_dates"]
+exports_a_exclure_details = dataset["export_exclusion_details"]
+nb_imput_bruts_courant = dataset["nb_imput_bruts_courant"]
+nb_imput_bruts_historique = dataset["nb_imput_bruts_historique"]
+imput_bruts_details = dataset["imput_bruts_details"]
 
-# Ingest information from contracts
-if (filename_contrats is not None):
-    df_contrats = pd.read_csv(filename_contrats, header=1,
-                              sep=';', decimal=',', thousands=' ')
-
-    df_contrats = df_contrats[df_contrats['Agrégé auto'].str.contains(
-        "Oui") == True]
-    df_contrats.drop(['Crédit', 'Consultant', 'Agrégé auto'],
-                     inplace=True, axis=1)
-    df_contrats = df_contrats[~df_contrats['Titulaire(s)'].isin(
-        ["NAVARRO Camille", "NAVARRO Emilie", "CALMET Jean-marc", "DAVID Lionel"])]
-    
-    df_contrats = df_contrats[df_contrats['Enveloppe'].str.contains(
-        "Fip") == False]
-    df_contrats = df_contrats[df_contrats['Enveloppe'].str.contains(
-        "PEA") == False]
-
-
-    # Assurer que 'Montant total des rachats bruts' est numérique et gérer les NaN
-    if 'Montant total des rachats bruts' in df_contrats.columns:
-        df_contrats['Montant total des rachats bruts'] = pd.to_numeric(df_contrats['Montant total des rachats bruts'], errors='coerce').fillna(0)
-    else:
-        # Si la colonne n'existe pas, la créer et la remplir avec 0
-        df_contrats['Montant total des rachats bruts'] = 0.0
-
-    df_contrats['Frais'] = df_contrats['Montant total des versements bruts'] - \
-        df_contrats['Montant total des versements nets']
-    df_contrats['Frais'] = - df_contrats['Frais']
-
-    df_contrats['Ouverture'] = pd.to_datetime(
-        df_contrats['Ouverture'], format="mixed", errors='coerce').dt.normalize()
-    if 'Date de valorisation' in df_contrats.columns:
-        df_contrats['Date de valorisation'] = pd.to_datetime(
-            df_contrats['Date de valorisation'], format="%d/%m/%Y", errors='coerce'
-        ).dt.normalize()
-
-
+if not df_contrats.empty:
     st.dataframe(df_contrats)
 
-# Ingest allocations
-if (filename_allocations is not None):
-    df_allocations = pd.read_csv(
-        filename_allocations, sep=';', decimal=',', thousands=' ')
-    df_allocations['Titulaire(s)'] = df_allocations[['Nom', 'Prénom']].apply(
-        lambda x: ' '.join(x), axis=1)
-    df_allocations = df_allocations[~df_allocations['Titulaire(s)'].isin(
-        ["NAVARRO Camille", "NAVARRO Emilie", "CALMET Jean-marc", "DAVID Lionel"])]
-    df_allocations = df_allocations[~df_allocations['Prestation'].str.contains(
-        "PEA PME")]
-    df_allocations = df_allocations[~df_allocations['Prestation'].str.contains(
-        "FIP")]
-    df_allocations['Type'][df_allocations['Support']
-                           == 'NextStage Croissance A'] = 'Capital Risque'
-    df_allocations['Type'][df_allocations['Support'] ==
-                           'EXCELTIS RENDEMENT OCTOBRE 24'] = 'Fonds Structurés'
-    df_allocations['Type'][df_allocations['Support'] ==
-                           'SUNNY OPPORTUNITÉS 2025 R'] = 'Obligations à Echéance'
-    df_allocations['Type'][df_allocations['Support'] ==
-                           'R-co Target 2027 HY F EUR'] = 'Obligations à Echéance'
-    
-    # Updating contracts with allocation performance
-    df_summary_allocations = df_allocations[~df_allocations['Type'].isin(["Fonds en Euros"])]
-    df_summary_allocations = df_summary_allocations.groupby(
-        'Numéro contrat')['+/- value (en €)'].sum().reset_index('Numéro contrat')
-    
-    if (filename_contrats is not None):
-        df_contrats_upd = pd.merge(df_contrats, df_summary_allocations,
-                                how='left', left_on='N° de contrat', right_on='Numéro contrat')
-        df_contrats_upd['Performance embarquée'] = df_contrats_upd[
-            'Performance financière en euros (perf du contrat)'] - df_contrats_upd['+/- value (en €)']
-        df_contrats_upd.rename(
-            columns={'+/- value (en €)': 'Performance allocation'}, inplace=True)
-
-
-# Portfolio data (non utilisé actuellement)
-df_portfolio = pd.DataFrame()
-
-# Ingest historical data
-base_path = '/Users/jean-philippenavarro/Documents/10_CGP/20_Outils - Simulateurs/01_Suivi_AV_PER/00_Exports/old/'
-all_files = os.listdir(base_path)
-csv_files_history = list(filter(lambda f: f.endswith('.csv'), all_files))
-#filename_contrats = base_path + csv_files_contrats[0]
-csv_files_contrats = [k for k in csv_files_history if 'selection_actif' in k]
-
-df_contrat_agg = pd.DataFrame()
-for csv in csv_files_contrats:
-    df_contrats_a = pd.read_csv(base_path + csv, header=1,
-                              sep=';', decimal=',', thousands=' ',
-                              parse_dates=['Date de valorisation'], dayfirst=True)
-
-    # Extraire la date d'export du nom de fichier
-    # Format: Export_selection_actifs_adv_XXXXXX_DD_MM_YYYY_HH_MM.csv
-    import re
-    match = re.search(r'(\d{2})_(\d{2})_(\d{4})', csv)
-    if match:
-        day, month, year = match.groups()
-        date_export = pd.to_datetime(f"{year}-{month}-{day}")
-        df_contrats_a['Date export'] = date_export
-    else:
-        df_contrats_a['Date export'] = pd.NaT
-
-    df_contrats_a = df_contrats_a[df_contrats_a['Agrégé auto'].str.contains(
-        "Oui") == True]
-    df_contrats_a.drop(['Crédit', 'Consultant', 'Agrégé auto'],
-                     inplace=True, axis=1)
-    df_contrats_a = df_contrats_a[~df_contrats_a['Titulaire(s)'].isin(
-        ["NAVARRO Camille", "NAVARRO Emilie", "CALMET Jean-marc", "DAVID Lionel"])]
-    df_contrats_a = df_contrats_a[df_contrats_a['Enveloppe'].str.contains(
-        "Fip") == False]
-    df_contrats_a = df_contrats_a[df_contrats_a['Enveloppe'].str.contains(
-        "PEA") == False]
-
-    
-
-    # Assurer que 'Montant total des rachats bruts' est numérique et gérer les NaN pour l'historique
-    if 'Montant total des rachats bruts' in df_contrats_a.columns:
-        df_contrats_a['Montant total des rachats bruts'] = pd.to_numeric(df_contrats_a['Montant total des rachats bruts'], errors='coerce').fillna(0)
-    else:
-        # Si la colonne n'existe pas, la créer et la remplir avec 0
-        df_contrats_a['Montant total des rachats bruts'] = 0.0
-
-    df_contrats_a['Frais'] = df_contrats_a['Montant total des versements bruts'] - \
-        df_contrats_a['Montant total des versements nets']
-    df_contrats_a['Frais'] = - df_contrats_a['Frais']
-
-    df_contrats_a['Ouverture'] = pd.to_datetime(
-        df_contrats_a['Ouverture'], format="mixed").dt.normalize()
-    df_contrats_a['Date de valorisation'] = pd.to_datetime(
-        df_contrats_a['Date de valorisation'], format="%d/%m/%Y", errors='coerce').dt.normalize()
-    
-    df_contrat_agg = pd.concat([df_contrat_agg, df_contrats_a])
-
-# Filtrer les exports aberrants dès l'ingestion pour uniformiser les sorties (une seule fois)
-exports_a_exclure_resume, exports_a_exclure_details = detect_export_outliers(df_contrat_agg)
-dates_a_exclure = [d['date'] for d in exports_a_exclure_resume]
-
-if dates_a_exclure:
-    df_contrat_agg_filtered = df_contrat_agg[~df_contrat_agg['Date export'].isin(dates_a_exclure)].copy()
-    st.warning(f"⚠️ {len(dates_a_exclure)} export(s) avec données aberrantes exclu(s) dès l'ingestion")
+if exports_a_exclure_resume:
+    st.warning(
+        f"⚠️ {len(exports_a_exclure_resume)} export(s) avec données aberrantes exclu(s) dès l'ingestion"
+    )
     with st.expander("Voir les exports exclus"):
         for d in exports_a_exclure_resume:
             st.write(f"- **{d['date'].strftime('%d/%m/%Y')}** : {d['raison']}")
-else:
-    df_contrat_agg_filtered = df_contrat_agg.copy()
 
-if 'df_allocations' not in ss:
-    ss['df_allocations'] = pd.DataFrame()
-if 'df_contrats' not in ss :
-    ss['df_contrats'] = pd.DataFrame()
-if 'df_contrats_upd' not in ss :
-    ss['df_contrats_upd'] = pd.DataFrame()
-if 'df_summary_allocations' not in ss :
-    ss['df_summary_allocations'] = pd.DataFrame()
-if 'df_portfolio' not in ss:
-    ss['df_portfolio'] = pd.DataFrame()
-if 'df_contrat_agg' not in ss:
-    ss['df_contrat_agg'] = pd.DataFrame()
-if 'df_contrat_agg_filtered' not in ss:
-    ss['df_contrat_agg_filtered'] = pd.DataFrame()
-if 'export_exclusion_dates' not in ss:
-    ss['export_exclusion_dates'] = []
-if 'export_exclusion_details' not in ss:
-    ss['export_exclusion_details'] = []
-if 'df_contrat_agg_raw' not in ss:
-    ss['df_contrat_agg_raw'] = pd.DataFrame()
+nb_imput_total = int(nb_imput_bruts_courant + nb_imput_bruts_historique)
+if nb_imput_total > 0:
+    st.info(
+        f"ℹ️ Versements bruts imputes depuis versements nets: {nb_imput_total} ligne(s) "
+        f"(courant: {nb_imput_bruts_courant}, historique: {nb_imput_bruts_historique})."
+    )
+    if imput_bruts_details:
+        df_imput_bruts = pd.concat(imput_bruts_details, ignore_index=True).drop_duplicates()
+        with st.expander("Voir les contrats concernes par l'imputation des versements bruts"):
+            st.dataframe(df_imput_bruts, hide_index=True)
 
-ss['df_allocations'] = df_allocations
-ss['df_contrats'] = df_contrats 
-ss['df_contrats_upd'] = df_contrats_upd
-ss['df_summary_allocations'] = df_summary_allocations
-ss['df_portfolio'] = df_portfolio
-ss['df_contrat_agg_raw'] = df_contrat_agg
-ss['df_contrat_agg'] = df_contrat_agg_filtered
-ss['df_contrat_agg_filtered'] = df_contrat_agg_filtered
-ss['export_exclusion_dates'] = exports_a_exclure_resume
-ss['export_exclusion_details'] = exports_a_exclure_details
+# Filtre global des titulaires (persistant) pour le reste de l'application
+st.subheader("Filtrage global des titulaires")
+
+all_holders = (
+    sorted(df_contrats["Titulaire(s)"].astype(str).unique().tolist())
+    if not df_contrats.empty and "Titulaire(s)" in df_contrats.columns
+    else []
+)
+if "global_holder_filter_selection" not in ss:
+    ss["global_holder_filter_selection"] = all_holders
+
+presets = load_contract_filter_presets()
+preset_names = sorted(presets.keys())
+
+col_preset, col_load, col_reset = st.columns([2, 1, 1])
+with col_preset:
+    selected_preset_name = st.selectbox(
+        "Profil de filtre sauvegarde",
+        options=["(Aucun)"] + preset_names,
+        index=0,
+        key="holder_filter_preset_selector",
+    )
+with col_load:
+    load_preset_clicked = st.button("Charger")
+with col_reset:
+    reset_filter_clicked = st.button("Tout afficher")
+
+if load_preset_clicked and selected_preset_name != "(Aucun)":
+    loaded_holders = [h for h in presets.get(selected_preset_name, []) if h in all_holders]
+    ss["global_holder_filter_selection"] = loaded_holders
+
+if reset_filter_clicked:
+    ss["global_holder_filter_selection"] = all_holders
+
+selected_holders = st.multiselect(
+    "Titulaires affiches dans le reste de l'application",
+    options=all_holders,
+    key="global_holder_filter_selection",
+)
+
+save_col, save_name_col, delete_col = st.columns([1, 2, 1])
+with save_name_col:
+    preset_name_to_save = st.text_input("Nom du profil", key="holder_filter_profile_name")
+with save_col:
+    save_profile_clicked = st.button("Sauvegarder profil")
+with delete_col:
+    delete_profile_clicked = st.button("Supprimer profil")
+
+if save_profile_clicked:
+    clean_name = preset_name_to_save.strip()
+    if not clean_name:
+        st.warning("Veuillez saisir un nom de profil.")
+    else:
+        presets[clean_name] = [str(h) for h in selected_holders]
+        save_contract_filter_presets(presets)
+        st.success(f"Profil '{clean_name}' sauvegarde.")
+
+if delete_profile_clicked:
+    clean_name = preset_name_to_save.strip()
+    if not clean_name:
+        st.warning("Indiquez le nom du profil a supprimer.")
+    elif clean_name not in presets:
+        st.warning("Profil introuvable.")
+    else:
+        presets.pop(clean_name, None)
+        save_contract_filter_presets(presets)
+        st.success(f"Profil '{clean_name}' supprime.")
+
+effective_holders = [str(h) for h in selected_holders]
+if len(effective_holders) == 0 and all_holders:
+    st.warning("Aucun titulaire selectionne: le filtre est ignore et tous les titulaires sont affiches.")
+    effective_holders = all_holders
+
+filtered = filter_dataset_by_holders(dataset, selected_holders=effective_holders)
+effective_contracts = filtered["effective_contracts"]
+
+if "df_contrat_selected" in ss and not ss["df_contrat_selected"].empty:
+    contrat_actif = (
+        str(ss["df_contrat_selected"]["N° de contrat"].iloc[0])
+        if "N° de contrat" in ss["df_contrat_selected"].columns
+        else None
+    )
+    if contrat_actif and contrat_actif not in set(effective_contracts):
+        ss["df_contrat_selected"] = pd.DataFrame()
+        ss["df_allocations_client"] = pd.DataFrame()
+        ss["contrat"] = None
+        ss["client"] = None
+
+for key in [
+    "df_allocations",
+    "df_contrats",
+    "df_contrats_upd",
+    "df_summary_allocations",
+    "df_portfolio",
+    "df_contrat_agg",
+    "df_contrat_agg_filtered",
+    "df_contrat_agg_raw",
+    "df_contrats_raw",
+    "df_contrats_upd_raw",
+    "df_allocations_raw",
+    "df_summary_allocations_raw",
+]:
+    if key not in ss:
+        ss[key] = pd.DataFrame()
+
+if "export_exclusion_dates" not in ss:
+    ss["export_exclusion_dates"] = []
+if "export_exclusion_details" not in ss:
+    ss["export_exclusion_details"] = []
+
+ss["df_allocations_raw"] = df_allocations
+ss["df_contrats_raw"] = df_contrats
+ss["df_contrats_upd_raw"] = df_contrats_upd
+ss["df_summary_allocations_raw"] = df_summary_allocations
+
+ss["df_allocations"] = filtered["df_allocations"]
+ss["df_contrats"] = filtered["df_contrats"]
+ss["df_contrats_upd"] = filtered["df_contrats_upd"]
+ss["df_summary_allocations"] = filtered["df_summary_allocations"]
+ss["df_portfolio"] = df_portfolio
+ss["df_contrat_agg_raw"] = filtered["df_contrat_agg_raw"]
+ss["df_contrat_agg"] = filtered["df_contrat_agg"]
+ss["df_contrat_agg_filtered"] = filtered["df_contrat_agg_filtered"]
+ss["export_exclusion_dates"] = exports_a_exclure_resume
+ss["export_exclusion_details"] = exports_a_exclure_details

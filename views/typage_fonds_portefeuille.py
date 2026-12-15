@@ -4,6 +4,7 @@ import pandas as pd
 import streamlit as st
 from streamlit import session_state as ss
 
+from config import TYPAGE_FONDS_FILE
 from typage_fonds_utils import (
     SIMPLIFIED_CATEGORIES,
     default_support_rules,
@@ -13,7 +14,7 @@ from typage_fonds_utils import (
 )
 
 BASE_DIR = Path(__file__).resolve().parents[1]
-MAPPING_PATH = BASE_DIR / "defaults" / "typage_fonds_portefeuille.json"
+MAPPING_PATH = TYPAGE_FONDS_FILE
 
 
 def _extract_quantalys_categories():
