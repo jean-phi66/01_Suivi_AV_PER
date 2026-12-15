@@ -6,6 +6,7 @@ import plotly.graph_objects as go
 import streamlit as st
 from streamlit import session_state as ss
 
+from config import FONDS_CATALOGUE_FILE
 from data_loader import to_numeric_amount
 from proxeema_client import (
     fetch_suravenir_arbitrage_context,
@@ -16,7 +17,7 @@ from proxeema_client import (
 from suravenir_arbitrage_ui import render_suravenir_arbitrage_section
 
 BASE_DIR = Path(__file__).resolve().parents[1]
-CATALOGUE_PATH = BASE_DIR / "defaults" / "fonds_catalogue.json"
+CATALOGUE_PATH = FONDS_CATALOGUE_FILE
 
 DIVEST_COLUMNS = [
     "Support",

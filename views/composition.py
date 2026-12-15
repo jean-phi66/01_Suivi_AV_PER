@@ -7,6 +7,7 @@ import pandas as pd
 import plotly.express as px
 
 from analyse_SRI import generate_fig_SRI
+from config import TYPAGE_FONDS_FILE
 from reporting_helpers import (
     build_composition_figures,
     get_suravenir_details_for_contract,
@@ -16,7 +17,7 @@ from reporting_helpers import (
 st.title("Analyse de l'allocation")
 
 BASE_DIR = Path(__file__).resolve().parents[1]
-MAPPING_PATH = BASE_DIR / "defaults" / "typage_fonds_portefeuille.json"
+MAPPING_PATH = TYPAGE_FONDS_FILE
 
 df_allocations_client = ss['df_allocations_client']
 df_contrat_selected = ss['df_contrat_selected']

@@ -36,18 +36,43 @@ def _format_docusign_number(val: float, max_decimals: int = 2) -> str:
     return txt.replace(".", ",")
 
 
-def find_chrome_binary() -> str:
-    """Localise le binaire Google Chrome / Chromium disponible sur le poste."""
+def find_chromium_binary() -> str:
+    """Localise un binaire Chrome, Chromium ou Edge disponible sur le poste (retourne '' si absent)."""
+    env_bin = os.environ.get("CHROME_BIN", "").strip()
     candidates = [
+        env_bin,
         "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
         "/Applications/Chromium.app/Contents/MacOS/Chromium",
         shutil.which("google-chrome") or "",
+        shutil.which("chrome") or "",
         shutil.which("chromium") or "",
         shutil.which("chromium-browser") or "",
     ]
+    if os.name == "nt":
+        program_files = os.environ.get("PROGRAMFILES", r"C:\Program Files")
+        program_files_x86 = os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)")
+        local_app_data = os.environ.get("LOCALAPPDATA", "")
+        candidates.extend(
+            [
+                os.path.join(program_files, "Google", "Chrome", "Application", "chrome.exe"),
+                os.path.join(program_files_x86, "Google", "Chrome", "Application", "chrome.exe"),
+                os.path.join(local_app_data, "Google", "Chrome", "Application", "chrome.exe") if local_app_data else "",
+                os.path.join(program_files_x86, "Microsoft", "Edge", "Application", "msedge.exe"),
+                os.path.join(program_files, "Microsoft", "Edge", "Application", "msedge.exe"),
+                shutil.which("msedge") or "",
+            ]
+        )
     for path in candidates:
         if path and os.path.exists(path):
             return path
+    return ""
+
+
+def find_chrome_binary() -> str:
+    """Localise le binaire Google Chrome / Chromium disponible sur le poste."""
+    path = find_chromium_binary()
+    if path:
+        return path
     raise FileNotFoundError(
         "Google Chrome est introuvable pour le pré-remplissage automatique. "
         "Utilisez le lien DocuSign manuel."
@@ -522,12 +547,15 @@ def launch_chrome_and_autofill_docusign_ipro1(
         "--new-window",
         clean_uri,
     ]
-    subprocess.Popen(
-        cmd,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-    )
+    popen_kwargs: dict[str, Any] = {
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        popen_kwargs["start_new_session"] = True
+    subprocess.Popen(cmd, **popen_kwargs)
 
     ws_url = _wait_for_docusign_ws_url(port, timeout_seconds=min(20.0, timeout_seconds))
     js_code = build_docusign_ipro1_js(params)

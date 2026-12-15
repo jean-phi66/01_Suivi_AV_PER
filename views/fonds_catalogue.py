@@ -5,8 +5,10 @@ import pandas as pd
 import streamlit as st
 from streamlit import session_state as ss
 
+from config import FONDS_CATALOGUE_FILE
+
 BASE_DIR = Path(__file__).resolve().parents[1]
-CATALOGUE_PATH = BASE_DIR / "defaults" / "fonds_catalogue.json"
+CATALOGUE_PATH = FONDS_CATALOGUE_FILE
 
 
 def _load_catalogue():
@@ -30,6 +32,7 @@ def _save_catalogue(items):
         if not name and not isin:
             continue
         payload.append({"Nom": name, "Code ISIN": isin})
+    CATALOGUE_PATH.parent.mkdir(parents=True, exist_ok=True)
     with CATALOGUE_PATH.open("w", encoding="utf-8") as handle:
         json.dump(payload, handle, ensure_ascii=False, indent=2)
 

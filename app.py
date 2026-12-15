@@ -174,6 +174,12 @@ gemini_api_page = st.Page(
     icon = '🔐'
 )
 
+app_settings_page = st.Page(
+    page = 'views/app_settings.py',
+    title = "Application & Mises à jour",
+    icon = '⚙️'
+)
+
 test_page = st.Page(
     page = 'views/time_serie.py',
     title = 'TEST',
@@ -216,7 +222,7 @@ nav_items = {
     ],    
     "Reporting": [batch_reports_page, pptx_report_page],
     "ANALYSE PDF": [tri_pdf_page],
-    "PARAMETRES": [catalogue_fonds_page, typage_fonds_page, gemini_api_page],
+    "PARAMETRES": [catalogue_fonds_page, typage_fonds_page, gemini_api_page, app_settings_page],
 }
 
 _proxeema_reloaded = _reload_module_if_modified("proxeema_client")

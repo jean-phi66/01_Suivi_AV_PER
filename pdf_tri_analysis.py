@@ -12,9 +12,11 @@ from typing import Any
 import pandas as pd
 import PyPDF2
 
+from config import REAL_DATA_OPERATIONS_PATH
+
 
 BASE_DIR = Path(__file__).resolve().parent
-DEFAULT_PDF_DIR = BASE_DIR / "00_Exports" / "04_Opérations"
+DEFAULT_PDF_DIR = Path(REAL_DATA_OPERATIONS_PATH)
 APICIL_OPERATIONS_FILENAME = "apicil_operations.json"
 
 DATE_PATTERN = re.compile(r"Situation de votre contrat au\s*(\d{2}/\d{2}/\d{4})", re.IGNORECASE)

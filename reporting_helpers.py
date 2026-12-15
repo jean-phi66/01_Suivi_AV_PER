@@ -10,14 +10,19 @@ import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 
-from config import BASE_EXPORTS_PATH, REAL_DATA_FONDS_PATH
+from config import (
+    BASE_EXPORTS_PATH,
+    REAL_DATA_FONDS_PATH,
+    REAL_DATA_OPERATIONS_PATH,
+    TYPAGE_FONDS_FILE,
+)
 from pdf_tri_analysis import compute_tri_at_valuation
 from tri_integration import build_contract_aliases, build_contract_tri_history
 from typage_fonds_utils import load_typage_config, map_simplified_type
 from waterfall_graphs import generate_allocations_waterfall, generate_contrats_waterfall
 
-DEFAULT_MAPPING_PATH = Path(__file__).resolve().parent / "defaults" / "typage_fonds_portefeuille.json"
-SURAVENIR_DETAILS_PATH = Path(BASE_EXPORTS_PATH) / "04_Opérations" / "suravenir_contract_details.json"
+DEFAULT_MAPPING_PATH = TYPAGE_FONDS_FILE
+SURAVENIR_DETAILS_PATH = Path(REAL_DATA_OPERATIONS_PATH) / "suravenir_contract_details.json"
 
 
 def suravenir_details_signature(path: Path = SURAVENIR_DETAILS_PATH) -> tuple:

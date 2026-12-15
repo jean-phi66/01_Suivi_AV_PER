@@ -15,14 +15,15 @@ from pathlib import Path
 
 import PyPDF2
 from pdfrw import PdfDict, PdfName, PdfObject, PdfReader, PdfString, PdfWriter
+from config import FONDS_CATALOGUE_FILE, MANDATAIRE_FILE, REAL_DATA_FONDS_PATH
 from gemini_secret import load_gemini_api_key
 from suravenir_arbitrage_ui import render_suravenir_arbitrage_section
 
 BASE_DIR = Path(__file__).resolve().parents[1]
 TEMPLATE_PATH = BASE_DIR / "pdf" / "PER" / "Fiche Conseil Vierge Courtage PPv3.pdf"
-MANDATAIRE_PATH = BASE_DIR / "defaults" / "mandataire.json"
-CATALOGUE_PATH = BASE_DIR / "defaults" / "fonds_catalogue.json"
-TOP_FUNDS_PATH = BASE_DIR / "00_Exports" / "3_Fonds" / "Export_Top_10_test.csv"
+MANDATAIRE_PATH = MANDATAIRE_FILE
+CATALOGUE_PATH = FONDS_CATALOGUE_FILE
+TOP_FUNDS_PATH = Path(REAL_DATA_FONDS_PATH) / "Export_Top_10_test.csv"
 HORIZON_RETIREMENT_VALUE = "/5"
 PROFILE_BALANCED_VALUE = "/3"
 OBJECTIVE_FIELD_MAP = {

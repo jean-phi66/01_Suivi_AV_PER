@@ -8,12 +8,14 @@ from pathlib import Path
 import re
 import unicodedata
 
+from config import REAL_DATA_OLD_PATH
+
 df_allocations = ss['df_allocations']
 df_allocations_all = ss.get('df_allocations_raw', df_allocations)
 df_contrats_ref = ss.get('df_contrats_raw', ss.get('df_contrats', pd.DataFrame()))
 df_contrats_filtered = ss.get('df_contrats', pd.DataFrame())
 BASE_DIR = Path(__file__).resolve().parents[1]
-HISTORICAL_EXPORTS_DIR = BASE_DIR / "00_Exports" / "old"
+HISTORICAL_EXPORTS_DIR = Path(REAL_DATA_OLD_PATH)
 
 allowed_contracts = set()
 if not df_contrats_filtered.empty and 'N° de contrat' in df_contrats_filtered.columns:

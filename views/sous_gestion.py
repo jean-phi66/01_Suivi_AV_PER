@@ -16,7 +16,10 @@ df_contrat_agg_filtered = ss.get('df_contrat_agg_filtered', df_contrat_agg)
 # Utiliser la version filtrée par défaut pour l'ensemble des graphiques historiques
 df_contrat_agg = df_contrat_agg_filtered
 
-locale.setlocale(locale.LC_ALL, '')
+try:
+    locale.setlocale(locale.LC_ALL, '')
+except locale.Error:
+    pass
 # st.dataframe(df_contrats)
 
 # --- SYNTHESE ENCOURS / DONUT EN TÊTE DE PAGE ---

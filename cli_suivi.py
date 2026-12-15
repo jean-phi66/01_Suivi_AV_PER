@@ -26,7 +26,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from analyse_SRI import generate_fig_SRI
-from config import BASE_EXPORTS_PATH
+from config import BASE_EXPORTS_PATH, FONDS_CATALOGUE_FILE
 from data_loader import (
     ContractLookupError,
     load_suivi_dataset,
@@ -1264,7 +1264,7 @@ def _resolve_full_contract_ref(selection: dict[str, Any]) -> str:
 
 def _load_catalogue_funds() -> list[dict[str, str]]:
     """Charge le catalogue des supports configuré dans `defaults/fonds_catalogue.json`."""
-    cat_path = PROJECT_ROOT / "defaults" / "fonds_catalogue.json"
+    cat_path = FONDS_CATALOGUE_FILE
     if not cat_path.exists():
         return []
     try:

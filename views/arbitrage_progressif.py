@@ -8,6 +8,7 @@ import plotly.graph_objects as go
 import streamlit as st
 from streamlit import session_state as ss
 
+from config import FONDS_CATALOGUE_FILE
 from data_loader import to_numeric_amount
 from docusign_autofill import launch_chrome_and_autofill_docusign_ipro1
 from proxeema_client import (
@@ -21,7 +22,7 @@ from proxeema_client import (
 )
 
 BASE_DIR = Path(__file__).resolve().parents[1]
-CATALOGUE_PATH = BASE_DIR / "defaults" / "fonds_catalogue.json"
+CATALOGUE_PATH = FONDS_CATALOGUE_FILE
 
 REINVEST_COLUMNS = [
     "Support",

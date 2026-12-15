@@ -22,11 +22,12 @@ from reporting_helpers import (
     load_latest_fund_perf_file,
     resolve_payment_source,
 )
+from config import REAL_DATA_FONDS_PATH, TYPAGE_FONDS_FILE
 from typage_fonds_utils import load_typage_config, map_simplified_type
 from allocation_history import allocation_history_signature, load_allocation_history
 
 BASE_DIR = Path(__file__).resolve().parents[1]
-MAPPING_PATH = BASE_DIR / "defaults" / "typage_fonds_portefeuille.json"
+MAPPING_PATH = TYPAGE_FONDS_FILE
 
 
 def format_pct(value):
@@ -1109,7 +1110,7 @@ st.divider()
 st.subheader("Évolution des fonds du contrat (base 100)")
 
 import os
-fonds_dir = "/Users/jean-philippenavarro/Documents/10_CGP/20_Outils - Simulateurs/01_Suivi_AV_PER/00_Exports/3_Fonds"
+fonds_dir = REAL_DATA_FONDS_PATH
 df_perfs, latest_file = load_latest_fund_perf_file(fonds_dir)
 
 if df_perfs.empty or latest_file is None:

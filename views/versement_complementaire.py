@@ -6,7 +6,7 @@ import plotly.graph_objects as go
 import streamlit as st
 from streamlit import session_state as ss
 
-from config import BASE_EXPORTS_PATH
+from config import BASE_EXPORTS_PATH, FONDS_CATALOGUE_FILE, REAL_DATA_ANNEXES_PATH
 from data_loader import to_numeric_amount
 from proxeema_client import (
     fetch_suravenir_ve_context,
@@ -19,8 +19,8 @@ from proxeema_client import (
 )
 
 BASE_DIR = Path(__file__).resolve().parents[1]
-CATALOGUE_PATH = BASE_DIR / "defaults" / "fonds_catalogue.json"
-ANNEXES_EXPORT_DIR = Path(BASE_EXPORTS_PATH) / "05_Annexes_Fiche_Conseil"
+CATALOGUE_PATH = FONDS_CATALOGUE_FILE
+ANNEXES_EXPORT_DIR = Path(REAL_DATA_ANNEXES_PATH)
 
 TABLE_COLUMNS = [
     "Support",

@@ -69,9 +69,21 @@ _KALEIDO_PATCHED = False
 
 
 def _ensure_kaleido_space_safe() -> None:
-    """Contournement Kaleido 0.2.1 lorsque le chemin du venv contient des espaces (macOS/Linux)."""
+    """Contournement Kaleido 0.2.1 (macOS/Linux avec espaces) et détection navigateur (Windows)."""
     global _KALEIDO_PATCHED
-    if _KALEIDO_PATCHED or os.name == "nt":
+    if _KALEIDO_PATCHED:
+        return
+    if os.name == "nt":
+        if not os.environ.get("BROWSER_PATH"):
+            try:
+                from docusign_autofill import find_chromium_binary
+
+                browser_bin = find_chromium_binary()
+                if browser_bin:
+                    os.environ["BROWSER_PATH"] = browser_bin
+            except Exception:
+                pass
+        _KALEIDO_PATCHED = True
         return
     try:
         from kaleido.scopes.base import BaseScope
@@ -534,8 +546,11 @@ def _add_section_separator_slide(
 
 def _load_mandataire_info() -> dict[str, str]:
     """Charge les coordonnées du cabinet / mandataire depuis mandataire.json ou defaults/mandataire.json."""
+    from config import MANDATAIRE_FILE
+
     base_dir = Path(__file__).resolve().parent
     candidates = [
+        MANDATAIRE_FILE,
         base_dir / "mandataire.json",
         base_dir / "defaults" / "mandataire.json",
         Path.cwd() / "mandataire.json",

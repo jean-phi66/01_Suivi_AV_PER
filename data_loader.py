@@ -15,6 +15,7 @@ import pandas as pd
 
 from config import (
     BASE_EXPORTS_PATH,
+    CONTRACT_FILTERS_FILE,
     DEMO_DATA_ALLOCATIONS_FILE,
     DEMO_DATA_CONTRATS_FILE,
     REAL_DATA_ALLOCATIONS_PATH,
@@ -23,7 +24,7 @@ from config import (
 from tri_integration import build_contract_aliases
 
 BASE_DIR = Path(__file__).resolve().parent
-CONTRACT_FILTERS_PATH = BASE_DIR / "defaults" / "contract_filters.json"
+CONTRACT_FILTERS_PATH = CONTRACT_FILTERS_FILE
 EXCLUDED_HOLDERS = ["NAVARRO Camille", "NAVARRO Emilie", "CALMET Jean-marc", "DAVID Lionel"]
 
 

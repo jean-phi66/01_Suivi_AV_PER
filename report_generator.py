@@ -3,6 +3,8 @@ Module pour la génération de rapports PDF
 Contient la classe PDF personnalisée et les fonctions de génération de rapport
 """
 
+from pathlib import Path
+
 import pandas as pd
 import plotly.io as pio
 from fpdf import FPDF
@@ -82,9 +84,10 @@ class PDF(FPDF):
         try:
             # Enregistrer explicitement les styles de police pour la famille "Calibri"
             # uni=True est recommandé pour le support Unicode avec les polices TTF.
-            self.add_font(family="Calibri", style="", fname="Calibri.ttf", uni=True)
-            self.add_font(family="Calibri", style="B", fname="Calibri Bold.ttf", uni=True)
-            self.add_font(family="Calibri", style="I", fname="Calibri Italic.ttf", uni=True) 
+            base_dir = Path(__file__).resolve().parent
+            self.add_font(family="Calibri", style="", fname=str(base_dir / "Calibri.ttf"), uni=True)
+            self.add_font(family="Calibri", style="B", fname=str(base_dir / "Calibri Bold.ttf"), uni=True)
+            self.add_font(family="Calibri", style="I", fname=str(base_dir / "Calibri Italic.ttf"), uni=True)
             self.font_family = "Calibri"
         except RuntimeError as e:
             # Fallback to helvetica if Calibri is not found
@@ -321,7 +324,12 @@ def add_allocation_table(pdf, df_alloc_client_data):
 
 def convert_figure_to_image(fig, img_scale=1.5):
     """Convertit une figure Plotly en bytes d'image PNG"""
-    return fig.to_image(format="png", engine="kaleido", scale=img_scale) if fig else None
+    if not fig:
+        return None
+    from pptx_report_generator import _ensure_kaleido_space_safe
+
+    _ensure_kaleido_space_safe()
+    return fig.to_image(format="png", engine="kaleido", scale=img_scale)
 
 
 def generate_rapport_pdf(client_name, contrat_num, df_contrat_sel,
