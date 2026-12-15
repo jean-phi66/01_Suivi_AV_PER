@@ -207,6 +207,10 @@ if fetch_surav_clicked:
                 st.write("🔑 Utilisation du jeton Bearer Proxeema fourni manuellement...")
                 prox_token = manual_token.strip()
             else:
+                if not (username or "").strip() or not password:
+                    raise ValueError(
+                        "Identifiants Proxeema requis (en haut de la page) pour lister les contrats Suravenir avant la connexion à Oriadys."
+                    )
                 st.write("🔐 Authentification sur Proxeema pour lister les contrats Suravenir et leurs identifiants...")
                 prox_token = authenticate_proxeema(username, password)
                 st.write("✅ Liste des contrats récupérée depuis Proxeema.")
@@ -289,6 +293,10 @@ if fetch_surav_details_clicked:
                 st.write("🔑 Utilisation du jeton Bearer Proxeema fourni manuellement...")
                 prox_token = manual_token.strip()
             else:
+                if not (username or "").strip() or not password:
+                    raise ValueError(
+                        "Identifiants Proxeema requis (en haut de la page) pour lister les contrats Suravenir avant la connexion à Oriadys."
+                    )
                 st.write("🔐 Authentification sur Proxeema pour lister les contrats Suravenir...")
                 prox_token = authenticate_proxeema(username, password)
                 st.write("✅ Liste des contrats récupérée.")

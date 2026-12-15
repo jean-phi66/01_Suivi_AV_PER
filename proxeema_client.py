@@ -266,7 +266,10 @@ def authenticate_proxeema(username: str, password: str, timeout: int = 25) -> st
     username = (username or "").strip()
     password = password or ""
     if not username or not password:
-        raise ValueError("Identifiant et mot de passe requis.")
+        raise ValueError(
+            "Identifiant et mot de passe Proxeema requis "
+            "(section « Identifiants Proxeema » en haut de la page Import Proxeema)."
+        )
 
     session = requests.Session()
     session.headers.update(
