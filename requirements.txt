@@ -14,3 +14,4 @@ python-pptx>=1.0.0
 xlsxwriter>=3.2.0
 scipy>=1.11.0
 pillow>=10.0.0
+tornado>=6.4.0

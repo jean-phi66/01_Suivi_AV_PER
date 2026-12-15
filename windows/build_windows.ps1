@@ -115,8 +115,10 @@ New-Item -ItemType Directory -Force -Path $RelocRoot, $RelocData | Out-Null
 Copy-Item -Path (Join-Path $StageDir "*") -Destination $RelocRoot -Recurse -Force
 
 $PrevDataDir = $env:SUIVI_AV_PER_DATA_DIR
+$PrevPythonUtf8 = $env:PYTHONUTF8
 try {
     $env:SUIVI_AV_PER_DATA_DIR = $RelocData
+    $env:PYTHONUTF8 = "1"
     & (Join-Path $RelocRoot "python\python.exe") (Join-Path $RelocRoot "app\windows\smoke_test.py") --strict
     if ($LASTEXITCODE -ne 0) { throw "Le smoke test de relocalisation a échoué." }
 }
@@ -125,6 +127,11 @@ finally {
         Remove-Item Env:SUIVI_AV_PER_DATA_DIR -ErrorAction SilentlyContinue
     } else {
         $env:SUIVI_AV_PER_DATA_DIR = $PrevDataDir
+    }
+    if ($null -eq $PrevPythonUtf8) {
+        Remove-Item Env:PYTHONUTF8 -ErrorAction SilentlyContinue
+    } else {
+        $env:PYTHONUTF8 = $PrevPythonUtf8
     }
     Remove-Item -Recurse -Force (Split-Path -Parent $RelocRoot) -ErrorAction SilentlyContinue
 }

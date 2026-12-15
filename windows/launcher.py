@@ -190,6 +190,7 @@ def main() -> int:
     logger = _setup_logging()
     data_dir = _resolve_data_dir()
     data_dir.mkdir(parents=True, exist_ok=True)
+    os.environ.setdefault("PYTHONUTF8", "1")
     os.environ["SUIVI_AV_PER_DATA_DIR"] = str(data_dir)
     if args.demo:
         os.environ["DEMO_MODE"] = "true"
