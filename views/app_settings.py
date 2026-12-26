@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import html
 import json
 import os
 from pathlib import Path
@@ -7,7 +8,9 @@ import platform
 import re
 import subprocess
 import sys
+import tempfile
 
+import requests
 import streamlit as st
 
 from config import (
@@ -25,6 +28,15 @@ from config import (
 )
 
 _INSTALLER_RE = re.compile(r"^Setup_Suivi_AV_PER_v(?P<version>\d+(?:\.\d+)*)\.exe$", re.IGNORECASE)
+DEFAULT_UPDATE_FOLDER = "https://drive.google.com/drive/folders/1X2fzSREHIQdqcvFUPD7TW5p1ZgqR0nw4"
+_GDRIVE_FOLDER_RE = re.compile(
+    r"https?://drive\.google\.com/(?:drive/(?:u/\d+/)?folders/|embeddedfolderview\?id=)([A-Za-z0-9_-]+)",
+    re.IGNORECASE,
+)
+_GDRIVE_ENTRY_RE = re.compile(
+    r'id="entry-([A-Za-z0-9_-]+)"[^>]*>.*?class="flip-entry-title"[^>]*>([^<]+)<',
+    re.DOTALL | re.IGNORECASE,
+)
 
 
 def _open_folder_in_os(folder: Path) -> None:
@@ -83,10 +95,11 @@ def _load_update_config() -> dict[str, str]:
         try:
             data = json.loads(UPDATE_CONFIG_FILE.read_text(encoding="utf-8"))
             if isinstance(data, dict):
-                return {"update_folder": str(data.get("update_folder", "")).strip()}
+                folder = str(data.get("update_folder", "")).strip()
+                return {"update_folder": folder or DEFAULT_UPDATE_FOLDER}
         except (OSError, json.JSONDecodeError):
             pass
-    return {"update_folder": ""}
+    return {"update_folder": DEFAULT_UPDATE_FOLDER}
 
 
 def _save_update_config(update_folder: str) -> None:
@@ -104,6 +117,127 @@ def _parse_semver(version: str) -> tuple[int, ...]:
             break
         parts.append(int(match.group(1)))
     return tuple(parts)
+
+
+def _extract_gdrive_folder_id(source: str) -> str | None:
+    match = _GDRIVE_FOLDER_RE.search(str(source or "").strip())
+    return match.group(1) if match else None
+
+
+def _download_gdrive_file(file_id: str, dest_path: Path | None = None, timeout: int = 120) -> bytes:
+    """Télécharge un fichier Google Drive public/partagé (gère l'avertissement antivirus sur les .exe)."""
+    url = "https://drive.usercontent.google.com/download"
+    params = {"id": file_id, "export": "download", "confirm": "t"}
+    with requests.get(url, params=params, stream=dest_path is not None, timeout=timeout) as resp:
+        resp.raise_for_status()
+        content_type = str(resp.headers.get("Content-Type") or "").lower()
+        if "text/html" in content_type and dest_path is not None:
+            raise RuntimeError(
+                "Google Drive a renvoyé une page HTML au lieu de l'installeur. "
+                "Vérifiez que le fichier est partagé en « Tous les utilisateurs disposant du lien »."
+            )
+        if dest_path is None:
+            return resp.content
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        with dest_path.open("wb") as fh:
+            for chunk in resp.iter_content(chunk_size=1024 * 256):
+                if chunk:
+                    fh.write(chunk)
+        return b""
+
+
+def _check_gdrive_folder_update(folder_url: str, folder_id: str) -> dict[str, object]:
+    """Vérifie la présence d'une mise à jour dans un dossier Google Drive partagé."""
+    list_url = f"https://drive.google.com/embeddedfolderview?id={folder_id}#list"
+    try:
+        resp = requests.get(list_url, timeout=15)
+    except requests.RequestException as exc:
+        return {"ok": False, "error": f"Impossible d'accéder au dossier Google Drive : {exc}"}
+
+    if resp.status_code in (401, 403) or "accounts.google.com" in str(resp.url or "").lower():
+        return {
+            "ok": False,
+            "error": (
+                "Accès refusé au dossier Google Drive. Vérifiez que le partage est réglé sur "
+                "« Tous les utilisateurs disposant du lien (Lecteur) » ou utilisez un dossier synchronisé localement."
+            ),
+        }
+    if resp.status_code >= 400:
+        return {"ok": False, "error": f"Erreur Google Drive (HTTP {resp.status_code})."}
+
+    entries = [
+        {"id": m.group(1), "name": html.unescape(m.group(2)).strip()}
+        for m in _GDRIVE_ENTRY_RE.finditer(resp.text)
+    ]
+    if not entries:
+        return {
+            "ok": False,
+            "error": "Aucun fichier visible dans ce dossier Google Drive (ou dossier non public).",
+        }
+
+    by_name = {e["name"].lower(): e for e in entries}
+    latest_entry = by_name.get("latest.json")
+    if latest_entry:
+        try:
+            raw_json = _download_gdrive_file(latest_entry["id"], dest_path=None, timeout=30)
+            meta = json.loads(raw_json.decode("utf-8-sig"))
+        except Exception as exc:
+            return {"ok": False, "error": f"Impossible de lire latest.json sur Google Drive : {exc}"}
+
+        if isinstance(meta, dict):
+            version = str(meta.get("version", "")).strip().lstrip("vV")
+            installer_name = str(meta.get("installer", "")).strip()
+            notes = str(meta.get("notes", "")).strip()
+            if version and installer_name:
+                inst_entry = by_name.get(installer_name.lower())
+                if not inst_entry:
+                    return {
+                        "ok": False,
+                        "error": f"latest.json référence '{installer_name}', mais ce fichier est absent du dossier Drive.",
+                    }
+                return {
+                    "ok": True,
+                    "source_type": "gdrive",
+                    "folder_url": folder_url,
+                    "version": version,
+                    "installer_name": inst_entry["name"],
+                    "installer_file_id": inst_entry["id"],
+                    "notes": notes,
+                    "is_newer": _parse_semver(version) > _parse_semver(APP_VERSION),
+                }
+
+    candidates: list[tuple[tuple[int, ...], str, dict[str, str]]] = []
+    for entry in entries:
+        m = _INSTALLER_RE.match(entry["name"])
+        if m:
+            ver_str = m.group("version")
+            candidates.append((_parse_semver(ver_str), ver_str, entry))
+
+    if not candidates:
+        return {
+            "ok": False,
+            "error": "Aucun fichier latest.json ni installeur Setup_Suivi_AV_PER_v*.exe trouvé sur Google Drive.",
+        }
+
+    candidates.sort(key=lambda row: row[0], reverse=True)
+    best_tuple, best_ver, best_entry = candidates[0]
+    return {
+        "ok": True,
+        "source_type": "gdrive",
+        "folder_url": folder_url,
+        "version": best_ver,
+        "installer_name": best_entry["name"],
+        "installer_file_id": best_entry["id"],
+        "notes": "",
+        "is_newer": best_tuple > _parse_semver(APP_VERSION),
+    }
+
+
+def _check_update_source(source_str: str) -> dict[str, object]:
+    folder_id = _extract_gdrive_folder_id(source_str)
+    if folder_id:
+        return _check_gdrive_folder_update(source_str, folder_id)
+    return _check_shared_folder_update(Path(source_str).expanduser())
 
 
 def _check_shared_folder_update(folder: Path) -> dict[str, object]:
@@ -220,38 +354,43 @@ with st.form("mandataire_form"):
 st.divider()
 
 # --- 3. Mises à jour ---
-st.subheader("3. Mises à jour (dossier partagé du cabinet / OneDrive / SharePoint)")
+st.subheader("3. Mises à jour (Google Drive / dossier partagé)")
 st.caption(
-    "Indiquez le dossier synchronisé contenant les nouveaux installeurs `Setup_Suivi_AV_PER_v*.exe` "
-    "(et éventuellement `latest.json`). Les mises à jour conservent l'intégralité de vos données clients."
+    "URL du dossier Google Drive ou chemin d'un dossier synchronisé contenant les nouveaux installeurs "
+    "`Setup_Suivi_AV_PER_v*.exe` (et éventuellement `latest.json`). Les mises à jour conservent l'intégralité de vos données clients."
 )
 
 update_cfg = _load_update_config()
 update_folder_input = st.text_input(
-    "Chemin du dossier partagé des mises à jour",
+    "URL Google Drive ou chemin du dossier des mises à jour",
     value=update_cfg["update_folder"],
-    placeholder=r"Ex. C:\Users\Prenom\OneDrive - Cabinet\Outils\Suivi_AV_PER_MisesAJour",
+    placeholder=DEFAULT_UPDATE_FOLDER,
 )
 
-col_u1, col_u2 = st.columns([1, 2])
+is_http_source = update_folder_input.strip().lower().startswith(("http://", "https://"))
+col_u1, col_u2, col_u3 = st.columns([1, 1, 1])
 with col_u1:
     if st.button("💾 Enregistrer ce dossier"):
         try:
             _save_update_config(update_folder_input)
-            st.success("Chemin enregistré.")
+            st.success("Source enregistrée.")
         except Exception as exc:
             st.error(f"Erreur lors de l'enregistrement : {exc}")
 
 with col_u2:
     check_clicked = st.button("🔄 Vérifier les mises à jour", type="primary")
 
+with col_u3:
+    if is_http_source:
+        st.link_button("📂 Ouvrir le dossier Google Drive", update_folder_input.strip())
+
 if check_clicked:
     folder_str = update_folder_input.strip()
     if not folder_str:
-        st.warning("Veuillez renseigner un chemin de dossier partagé.")
+        st.warning("Veuillez renseigner une URL Google Drive ou un chemin de dossier.")
     else:
         _save_update_config(folder_str)
-        st.session_state["last_update_check"] = _check_shared_folder_update(Path(folder_str).expanduser())
+        st.session_state["last_update_check"] = _check_update_source(folder_str)
 
 last_check = st.session_state.get("last_update_check")
 if isinstance(last_check, dict):
@@ -260,11 +399,11 @@ if isinstance(last_check, dict):
     elif not last_check.get("is_newer"):
         st.success(
             f"✅ Vous disposez déjà de la dernière version disponible (installée : v{APP_VERSION}, "
-            f"dossier : v{last_check.get('version')})."
+            f"source : v{last_check.get('version')})."
         )
     else:
         new_ver = str(last_check.get("version"))
-        installer_path = Path(str(last_check.get("installer_path")))
+        is_gdrive = last_check.get("source_type") == "gdrive"
         notes = str(last_check.get("notes") or "").strip()
 
         st.info(f"🆕 Nouvelle version disponible : **v{new_ver}** (version actuelle : v{APP_VERSION})")
@@ -274,6 +413,15 @@ if isinstance(last_check, dict):
         if os.name == "nt":
             if st.button("⬇️ Installer la mise à jour", type="primary"):
                 try:
+                    if is_gdrive:
+                        inst_name = str(last_check.get("installer_name") or f"Setup_Suivi_AV_PER_v{new_ver}.exe")
+                        inst_id = str(last_check.get("installer_file_id") or "")
+                        dest_path = Path(tempfile.gettempdir()) / inst_name
+                        with st.spinner(f"Téléchargement de {inst_name} depuis Google Drive..."):
+                            _download_gdrive_file(inst_id, dest_path=dest_path)
+                        installer_path = dest_path
+                    else:
+                        installer_path = Path(str(last_check.get("installer_path")))
                     creation_flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(
                         subprocess, "CREATE_NEW_PROCESS_GROUP", 0
                     )
@@ -288,4 +436,7 @@ if isinstance(last_check, dict):
                 except Exception as exc:
                     st.error(f"Impossible de lancer l'installeur : {exc}")
         else:
-            st.caption(f"Installeur Windows disponible : `{installer_path}`")
+            if is_gdrive:
+                st.caption(f"Installeur Windows disponible sur Google Drive : `{last_check.get('installer_name')}`")
+            else:
+                st.caption(f"Installeur Windows disponible : `{last_check.get('installer_path')}`")
