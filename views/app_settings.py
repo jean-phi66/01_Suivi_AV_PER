@@ -14,6 +14,7 @@ import requests
 import streamlit as st
 
 from config import (
+    APP_DIR,
     APP_VERSION,
     BASE_EXPORTS_DIR,
     DATA_DIR,
@@ -39,15 +40,19 @@ _GDRIVE_ENTRY_RE = re.compile(
 )
 
 
+def _open_path_in_os(target: Path) -> None:
+    target_str = str(target)
+    if os.name == "nt":
+        os.startfile(target_str)  # type: ignore[attr-defined]
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", target_str])
+    else:
+        subprocess.Popen(["xdg-open", target_str])
+
+
 def _open_folder_in_os(folder: Path) -> None:
     ensure_data_structure()
-    target = str(folder)
-    if os.name == "nt":
-        os.startfile(target)  # type: ignore[attr-defined]
-    elif sys.platform == "darwin":
-        subprocess.Popen(["open", target])
-    else:
-        subprocess.Popen(["xdg-open", target])
+    _open_path_in_os(folder)
 
 
 def _count_files(directory: str | Path, extensions: tuple[str, ...]) -> int:
@@ -314,12 +319,22 @@ with col_info_2:
 st.caption(f"Dossier de données persistant : `{DATA_DIR}`")
 st.caption(f"Dossier des exports (`00_Exports`) : `{BASE_EXPORTS_DIR}`")
 
-if st.button("📂 Ouvrir le dossier des données", use_container_width=False):
-    try:
-        _open_folder_in_os(BASE_EXPORTS_DIR)
-        st.success("Dossier ouvert dans l'explorateur de fichiers.")
-    except Exception as exc:
-        st.error(f"Impossible d'ouvrir le dossier : {exc}")
+col_btn_data, col_btn_doc = st.columns([1, 1])
+with col_btn_data:
+    if st.button("📂 Ouvrir le dossier des données", use_container_width=False):
+        try:
+            _open_folder_in_os(BASE_EXPORTS_DIR)
+            st.success("Dossier ouvert dans l'explorateur de fichiers.")
+        except Exception as exc:
+            st.error(f"Impossible d'ouvrir le dossier : {exc}")
+with col_btn_doc:
+    user_guide_pdf = APP_DIR / "Mode_Emploi_Suivi_AV_PER.pdf"
+    if user_guide_pdf.is_file() and st.button("📖 Ouvrir le mode d'emploi (PDF)", use_container_width=False):
+        try:
+            _open_path_in_os(user_guide_pdf)
+            st.success("Mode d'emploi ouvert.")
+        except Exception as exc:
+            st.error(f"Impossible d'ouvrir le mode d'emploi : {exc}")
 
 c1, c2, c3, c4 = st.columns(4)
 c1.metric("Contrats (CSV)", _count_files(REAL_DATA_CONTRATS_PATH, (".csv",)))

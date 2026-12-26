@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "1.1.0"
+  #define AppVersion "1.1.1"
 #endif
 #ifndef StageDir
   #define StageDir "..\build\stage"
@@ -45,6 +45,7 @@ Name: "{autodesktop}\Suivi AV-PER"; Filename: "{app}\python\pythonw.exe"; Parame
 Name: "{group}\Suivi AV-PER"; Filename: "{app}\python\pythonw.exe"; Parameters: """{app}\app\windows\launcher.py"""; WorkingDir: "{app}\app"; IconFilename: "{app}\app\windows\app_icon.ico"
 Name: "{group}\Suivi AV-PER (Mode Démo)"; Filename: "{app}\python\pythonw.exe"; Parameters: """{app}\app\windows\launcher.py"" --demo"; WorkingDir: "{app}\app"; IconFilename: "{app}\app\windows\app_icon.ico"
 Name: "{group}\Ouvrir le dossier des données"; Filename: "explorer.exe"; Parameters: """{code:GetDataDir}"""; IconFilename: "{sys}\shell32.dll"; IconIndex: 4
+Name: "{group}\Mode d'emploi Suivi AV-PER (PDF)"; Filename: "{app}\app\Mode_Emploi_Suivi_AV_PER.pdf"
 Name: "{group}\Désinstaller Suivi AV-PER"; Filename: "{uninstallexe}"
 
 [Run]
