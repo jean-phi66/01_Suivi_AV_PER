@@ -35,9 +35,10 @@ fig_tri = ss.get('fig_tri')
 
 preferred_source = st.radio(
     "Source des versements pour le rapport",
-    options=["CSV contrats", "Releve d'operations TRI"],
+    options=["Relevés d'opérations", "CSV contrats"],
+    index=0,
     horizontal=True,
-    help="Si le relevé TRI n'est pas disponible pour ce contrat, le rapport repasse automatiquement sur les valeurs CSV.",
+    help="Si le relevé d'opérations n'est pas disponible pour ce contrat, le rapport repasse automatiquement sur les valeurs CSV.",
 )
 
 tri_contracts_df, tri_contracts_map = match_tri_analyses_to_contracts(

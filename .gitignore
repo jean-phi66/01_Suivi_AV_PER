@@ -1,5 +1,7 @@
 # Données sensibles - Exports
 00_Exports/
+defaults/anonymize_vault.json
+Bilan_*.pdf
 
 # Fichiers Python
 __pycache__/

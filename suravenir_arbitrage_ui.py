@@ -3,6 +3,7 @@ import pandas as pd
 import streamlit as st
 from streamlit import session_state as ss
 
+from operations_ui import render_extranet_security_caption
 from proxeema_client import (
     fetch_suravenir_arbitrage_context,
     load_suravenir_credentials,
@@ -35,8 +36,7 @@ def render_suravenir_arbitrage_section(
     (`typeAction="MISE_EN_ATTENTE"`, `typeArbitrage="PROPOSITION"`, aucun envoi client)
     d'un arbitrage sur l'extranet Oriadys Suravenir.
     """
-    st.divider()
-    st.subheader("Préparation et sauvegarde pour plus tard sur l'extranet Suravenir (Oriadys)")
+    render_extranet_security_caption("Suravenir (Oriadys)")
 
     if "SURAVENIR" not in str(partenaire_nom or "").upper():
         st.info(
@@ -58,7 +58,7 @@ def render_suravenir_arbitrage_section(
     if not sura_creds_saved:
         with st.expander("🔐 Identifiants Oriadys Suravenir (non enregistrés dans le coffre)", expanded=True):
             st.caption(
-                "Vous pouvez aussi les enregistrer de façon chiffrée dans l'onglet « Import Proxeema »."
+                "Vous pouvez aussi les enregistrer de façon chiffrée dans l'onglet « Import données »."
             )
             cs1, cs2 = st.columns(2)
             sura_manual_user = cs1.text_input(
@@ -135,12 +135,6 @@ def render_suravenir_arbitrage_section(
         value=False,
         disabled=not can_free,
         key=f"{key_prefix}_sura_gratuit_{contract_key}",
-    )
-
-    st.info(
-        "🔒 **Sécurité d'enregistrement** : la demande est contrôlée puis sauvegardée en statut "
-        "**Mise en attente (`typeAction=\"MISE_EN_ATTENTE\"`, `typeArbitrage=\"PROPOSITION\"`)** sur Oriadys. "
-        "**Aucun e-mail ni SMS n'est envoyé au client** ; vous pourrez la reprendre et l'envoyer plus tard depuis votre espace Suravenir."
     )
 
     if not can_submit:

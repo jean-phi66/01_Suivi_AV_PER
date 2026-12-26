@@ -39,7 +39,7 @@ from proxeema_client import (
     suravenir_credentials_exist,
 )
 
-st.title("Import Extranet Proxeema")
+st.title("Import données")
 st.caption(
     "Récupération automatique des derniers exports Contrats et Situations détaillées (Supports) "
     "depuis https://proxeema.finzzle-groupe.com/contrats-stellium"
@@ -576,8 +576,8 @@ if isinstance(otp_pending, dict):
 st.divider()
 st.subheader("Quantalys Optimiz-Portfolio (Historique de performance des fonds)")
 st.caption(
-    "Récupération automatique de tous les supports utilisés dans le portefeuille, mise à jour "
-    "d'une allocation iso-weight sur https://optimiz-portfolio.quantalys.com/Stellium "
+    "Récupération automatique de tous les supports du portefeuille et des listes de fonds types, "
+    "mise à jour différentielle d'une allocation iso-weight sur https://optimiz-portfolio.quantalys.com/Stellium "
     "(mêmes identifiants CAS Prodemial / Proxeema que ci-dessus) et téléchargement de l'historique quotidien en CSV (`Export_Top_10_test.csv`)."
 )
 
@@ -589,6 +589,11 @@ with col_q1:
         help="Si une allocation personnelle portant ce nom existe déjà sur Optimiz-Portfolio, sa composition sera mise à jour ; sinon elle sera créée.",
     )
 with col_q2:
+    include_model_lists_q = st.checkbox(
+        "Inclure les fonds des listes types",
+        value=True,
+        help="Ajoute automatiquement tous les supports uniques des listes de fonds types enregistrées (hors fonds euros et produits structurés sauf case cochée).",
+    )
     include_structured_q = st.checkbox(
         "Inclure les produits structurés dans l'allocation Optimiz-Portfolio",
         value=False,
@@ -601,19 +606,24 @@ with col_q2:
     )
 
 try:
-    preview_funds_info = extract_portfolio_funds_from_exports(include_structured=include_structured_q)
+    preview_funds_info = extract_portfolio_funds_from_exports(
+        include_structured=include_structured_q,
+        include_model_lists=include_model_lists_q,
+    )
+    ml_added_preview = int(preview_funds_info.get("model_lists_added_count") or 0)
+    ml_suffix = f", dont {ml_added_preview} issus des listes types" if ml_added_preview > 0 else ""
     with st.expander(
         f"Aperçu des supports détectés dans `{preview_funds_info['source_file'].name}` "
-        f"({len(preview_funds_info['target_funds'])} fonds retenus / {preview_funds_info['all_unique_count']} supports uniques)"
+        f"({len(preview_funds_info['target_funds'])} fonds retenus / {preview_funds_info['all_unique_count']} supports uniques{ml_suffix})"
     ):
         df_preview_target = pd.DataFrame(preview_funds_info["target_funds"]).rename(
-            columns={"code_isin": "Code ISIN", "support": "Support", "type": "Type"}
+            columns={"code_isin": "Code ISIN", "support": "Support", "type": "Type", "source": "Source"}
         )
         st.dataframe(df_preview_target, use_container_width=True, hide_index=True)
         if preview_funds_info["excluded_supports"]:
             st.caption(f"Supports exclus ({len(preview_funds_info['excluded_supports'])}) :")
             df_preview_excl = pd.DataFrame(preview_funds_info["excluded_supports"]).rename(
-                columns={"code_isin": "Code ISIN", "support": "Support", "type": "Type", "raison": "Raison"}
+                columns={"code_isin": "Code ISIN", "support": "Support", "type": "Type", "source": "Source", "raison": "Raison"}
             )
             st.dataframe(df_preview_excl, use_container_width=True, hide_index=True)
 except Exception as exc:
@@ -642,6 +652,7 @@ if fetch_quantalys_clicked:
                 password=password,
                 allocation_name=quantalys_alloc_name,
                 include_structured=include_structured_q,
+                include_model_lists=include_model_lists_q,
                 archive_previous=archive_fonds_prev,
                 progress_callback=_on_q_progress,
             )
@@ -660,13 +671,15 @@ if fetch_quantalys_clicked:
             if q_result["min_portfolio_date"] and q_result["max_portfolio_date"]
             else "disponible"
         )
+        ml_added_res = int(q_result.get("model_lists_added_count") or 0)
+        ml_detail = f", dont **{ml_added_res}** issus des listes types" if q_result.get("include_model_lists") and ml_added_res > 0 else ""
         st.success(
             f"✅ Fichier enregistré : **`{q_result['file_path'].name}`** "
             f"({q_result['size_bytes'] / (1024 * 1024):.2f} Mo, {q_result['line_count']:,} lignes, "
             f"historique {plage_dates}).\n\n"
             f"- **Allocation Optimiz-Portfolio** : `{q_result['allocation_name']}` (ID `{q_result['allocation_id']}`)\n"
             f"- **Fonds inclus (iso-weight)** : **{q_result['unique_products_count']}** fonds Quantalys "
-            f"(couvrant **{len(q_result['resolved_funds'])}** codes ISIN du portefeuille)"
+            f"(couvrant **{len(q_result['resolved_funds'])}** codes ISIN{ml_detail})"
         )
 
         with st.expander(f"Voir les {len(q_result['resolved_funds'])} supports résolus et intégrés dans l'historique"):

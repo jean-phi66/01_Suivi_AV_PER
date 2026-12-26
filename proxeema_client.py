@@ -22,6 +22,7 @@ from config import (
     BASE_EXPORTS_PATH,
     REAL_DATA_ALLOCATIONS_PATH,
     REAL_DATA_CONTRATS_PATH,
+    REAL_DATA_FONDS_MODELES_DIR,
     REAL_DATA_FONDS_PATH,
 )
 from gemini_secret import GEMINI_SECRET_DIR, ensure_secret_dir, get_fernet
@@ -268,7 +269,7 @@ def authenticate_proxeema(username: str, password: str, timeout: int = 25) -> st
     if not username or not password:
         raise ValueError(
             "Identifiant et mot de passe Proxeema requis "
-            "(section « Identifiants Proxeema » en haut de la page Import Proxeema)."
+            "(section « Identifiants Proxeema » en haut de la page Import données)."
         )
 
     session = requests.Session()
@@ -1261,12 +1262,16 @@ def authenticate_quantalys(username: str, password: str, timeout: int = 30) -> r
     return sess
 
 
-def extract_portfolio_funds_from_exports(include_structured: bool = False) -> dict:
+def extract_portfolio_funds_from_exports(
+    include_structured: bool = False,
+    include_model_lists: bool = True,
+) -> dict:
     """
-    Extrait la liste unique des supports (Code ISIN, Support, Type) présents dans le dernier
-    export `00_Exports/2_Situations_Detaillées/*.csv`.
-    Par défaut, exclut les supports en euros (`Support en euro`) ainsi que les produits structurés
-    (`Produits Structurés`, sauf si `include_structured=True`).
+    Extrait la liste unique des supports (Code ISIN, Support, Type, Source) présents dans le dernier
+    export `00_Exports/2_Situations_Detaillées/*.csv`, et optionnellement dans toutes les listes de
+    fonds types enregistrées (`load_model_lists()`).
+    Par défaut, exclut les supports en euros ainsi que les produits structurés
+    (sauf si `include_structured=True`).
     """
     alloc_dir = Path(REAL_DATA_ALLOCATIONS_PATH)
     csv_files = sorted(alloc_dir.glob("*.csv"), key=lambda p: p.stat().st_mtime, reverse=True)
@@ -1291,7 +1296,7 @@ def extract_portfolio_funds_from_exports(include_structured: bool = False) -> di
     reader = csv.DictReader(text_content.splitlines(), delimiter=";")
     unique_by_isin: dict[str, dict] = {}
     for row in reader:
-        isin = (row.get("Code ISIN") or "").strip()
+        isin = (row.get("Code ISIN") or "").strip().upper()
         support = (row.get("Support") or "").strip()
         support_type = (row.get("Type") or "").strip()
         if not isin:
@@ -1301,23 +1306,63 @@ def extract_portfolio_funds_from_exports(include_structured: bool = False) -> di
                 "code_isin": isin,
                 "support": support,
                 "type": support_type,
+                "source": "Portefeuille",
             }
+    portfolio_unique_count = len(unique_by_isin)
+
+    model_lists_count = 0
+    if include_model_lists:
+        # Import paresseux pour éviter tout import circulaire
+        from fonds_modeles_utils import load_model_lists
+
+        model_lists = load_model_lists()
+        model_lists_count = len(model_lists)
+        for ml in model_lists:
+            ml_name = str(ml.get("nom") or ml.get("id") or "Liste type").strip()
+            for f_item in (ml.get("fonds") or []):
+                if not isinstance(f_item, dict):
+                    continue
+                isin = str(
+                    f_item.get("Code ISIN") or f_item.get("code_isin") or f_item.get("isin") or ""
+                ).strip().upper()
+                if not isin:
+                    continue
+                nom = str(f_item.get("Nom") or f_item.get("support") or f_item.get("nom") or isin).strip()
+                stype = str(f_item.get("Type") or f_item.get("type") or "OPC").strip() or "OPC"
+                if isin in unique_by_isin:
+                    if unique_by_isin[isin]["source"] == "Portefeuille":
+                        unique_by_isin[isin]["source"] = "Portefeuille + Liste type"
+                else:
+                    unique_by_isin[isin] = {
+                        "code_isin": isin,
+                        "support": nom,
+                        "type": stype,
+                        "source": f"Liste type ({ml_name})",
+                    }
 
     target_funds: list[dict] = []
     excluded_supports: list[dict] = []
 
     for isin, info in unique_by_isin.items():
-        stype = info["type"]
-        if stype.lower() == "support en euro":
+        stype = str(info.get("type") or "")
+        stype_low = stype.lower()
+        if stype_low == "support en euro" or "fonds euro" in stype_low or isin.startswith("EURO"):
             excluded_supports.append({**info, "raison": "Fonds en euros (non coté dans Quantalys)"})
-        elif not include_structured and "structur" in stype.lower():
+        elif not include_structured and "structur" in stype_low:
             excluded_supports.append({**info, "raison": "Produit structuré exclu par défaut"})
         else:
             target_funds.append(info)
 
+    model_lists_added_count = sum(
+        1 for f_info in target_funds if str(f_info.get("source") or "").startswith("Liste type")
+    )
+
     return {
         "source_file": latest_csv,
         "all_unique_count": len(unique_by_isin),
+        "portfolio_unique_count": portfolio_unique_count,
+        "model_lists_count": model_lists_count,
+        "model_lists_added_count": model_lists_added_count,
         "target_funds": target_funds,
         "excluded_supports": excluded_supports,
     }
@@ -1381,13 +1426,13 @@ def _query_quantalys_recherche_data(
 def _resolve_quantalys_products(
     sess: requests.Session,
     target_funds: list[dict],
-    timeout: int = 45,
+    timeout: int = 60,
 ) -> dict:
     """
-    Résout chaque support du portefeuille en produit Quantalys (`ID_Produit`, `cTypeFinancialItem`,
+    Résout chaque support en produit Quantalys (`ID_Produit`, `cTypeFinancialItem`,
     `cClasseFinancialItem`, `sCodeISIN`, `sNom`).
-    Si un code assureur spécifique (ex: `IGP11000043C` ou `QS0002005277` pour `SCI Capimmo`)
-    n'est pas reconnu par son code ISIN, tente une résolution par le nom exact du support.
+    Interroge `/Recherche/Data` par lots de 40 ISIN (ouverts d'abord, puis tous statuts),
+    et tente une résolution par nom exact si un code assureur spécifique n'est pas reconnu.
     """
     if not target_funds:
         return {
@@ -1397,13 +1442,37 @@ def _resolve_quantalys_products(
             "unresolved_funds": [],
         }
 
-    isin_list = [f["code_isin"] for f in target_funds]
-    batch_rows = _query_quantalys_recherche_data(sess, "\n".join(isin_list), timeout=timeout)
+    isin_list = list(dict.fromkeys(f["code_isin"].strip().upper() for f in target_funds if f.get("code_isin")))
     by_isin: dict[str, dict] = {}
-    for row in batch_rows:
-        code = str(row.get("sCodeISIN") or "").strip().upper()
-        if code and code not in by_isin:
-            by_isin[code] = row
+    batch_size = 40
+    for i in range(0, len(isin_list), batch_size):
+        chunk = isin_list[i : i + batch_size]
+        batch_rows = _query_quantalys_recherche_data(
+            sess,
+            "\n".join(chunk),
+            timeout=timeout,
+            length=500,
+            open_to_buy_only=True,
+        )
+        for row in batch_rows:
+            code = str(row.get("sCodeISIN") or "").strip().upper()
+            if code and code not in by_isin:
+                by_isin[code] = row
+
+    missing_isins = [code for code in isin_list if code not in by_isin]
+    for i in range(0, len(missing_isins), batch_size):
+        chunk = missing_isins[i : i + batch_size]
+        batch_rows = _query_quantalys_recherche_data(
+            sess,
+            "\n".join(chunk),
+            timeout=timeout,
+            length=500,
+            open_to_buy_only=False,
+        )
+        for row in batch_rows:
+            code = str(row.get("sCodeISIN") or "").strip().upper()
+            if code and code not in by_isin:
+                by_isin[code] = row
 
     unique_products_by_id: dict[int, dict] = {}
     resolved_funds: list[dict] = []
@@ -1525,16 +1594,17 @@ def fetch_and_save_quantalys_top10_csv(
     password: str,
     allocation_name: str = "Top 10 test",
     include_structured: bool = False,
+    include_model_lists: bool = True,
     archive_previous: bool = True,
     output_filename: str = DEFAULT_TOP10_CSV_FILENAME,
     progress_callback=None,
 ) -> dict:
     """
     Automatise la mise à jour complète du fichier d'historique des fonds (`Export_Top_10_test.csv`) :
-    1. Récupère tous les fonds utilisés dans le dernier export des supports du portefeuille.
+    1. Récupère les fonds du dernier export des supports du portefeuille et (par défaut) des listes types.
     2. S'authentifie sur Quantalys Optimiz-Portfolio (`https://optimiz-portfolio.quantalys.com/Stellium`).
-    3. Résout les supports dans le référentiel Quantalys.
-    4. Crée ou met à jour l'allocation iso-weight (`allocation_name`) sur Optimiz-Portfolio.
+    3. Résout les supports dans le référentiel Quantalys (par lots de 40).
+    4. Crée ou met à jour en différentiel (lots de 25) l'allocation iso-weight (`allocation_name`).
     5. Télécharge l'historique quotidien des performances en CSV et l'enregistre dans `00_Exports/3_Fonds/`.
     """
     def _notify(step: int, total_steps: int, message: str):
@@ -1542,8 +1612,16 @@ def fetch_and_save_quantalys_top10_csv(
             progress_callback(step, total_steps, message)
 
     total_steps = 6
-    _notify(1, total_steps, "Extraction des supports utilisés dans le portefeuille...")
-    extracted = extract_portfolio_funds_from_exports(include_structured=include_structured)
+    _notify(
+        1,
+        total_steps,
+        "Extraction des supports du portefeuille"
+        + (" et des listes de fonds types..." if include_model_lists else "..."),
+    )
+    extracted = extract_portfolio_funds_from_exports(
+        include_structured=include_structured,
+        include_model_lists=include_model_lists,
+    )
     target_funds = extracted["target_funds"]
     if not target_funds:
         raise RuntimeError("Aucun fonds éligible n'a été trouvé dans l'export des situations détaillées.")
@@ -1564,13 +1642,19 @@ def fetch_and_save_quantalys_top10_csv(
     _notify(
         4,
         total_steps,
-        f"Mise à jour de l'allocation iso-weight « {allocation_name} » ({len(unique_products)} fonds)...",
+        f"Mise à jour différentielle de l'allocation iso-weight « {allocation_name} » ({len(unique_products)} fonds)...",
     )
     ajax_headers = {
         "X-Requested-With": "XMLHttpRequest",
         "Accept": "application/json, text/javascript, */*; q=0.01",
         "Referer": QUANTALYS_STELLIUM_URL,
     }
+    json_ajax_headers = {
+        "X-Requested-With": "XMLHttpRequest",
+        "Content-Type": "application/json; charset=UTF-8",
+        "Referer": QUANTALYS_STELLIUM_URL,
+    }
+    chunk_size = 25
 
     # Rechercher si l'allocation existe déjà parmi les allocations personnelles de l'utilisateur
     r_list = sess.post(
@@ -1591,6 +1675,7 @@ def fetch_and_save_quantalys_top10_csv(
         None,
     )
 
+    desired_ids = {int(p["ID_Produit"]) for p in unique_products}
     if existing_alloc:
         id_port = int(existing_alloc["ID_Port"])
         # S'assurer que le contrat est positionné sur -1 ("Aucun contrat spécifié") pour accepter tous les fonds
@@ -1598,14 +1683,14 @@ def fetch_and_save_quantalys_top10_csv(
             f"{QUANTALYS_BASE_URL}/Stellium/Allocation/UpdateAllocationNameAndContrat",
             json={"ID_Port": id_port, "sNom": allocation_name.strip(), "ID_Bassin": "-1"},
             headers={**ajax_headers, "Content-Type": "application/json; charset=UTF-8"},
-            timeout=30,
+            timeout=60,
         )
-        # Récupérer les lignes actuelles de l'allocation pour les remplacer proprement
+        # Récupérer les lignes actuelles pour n'appliquer que le différentiel (ajout / suppression)
         r_compo = sess.get(
             f"{QUANTALYS_BASE_URL}/Portefeuille/ReloadTableauComposition",
             params={"id": id_port},
             headers={"X-Requested-With": "XMLHttpRequest", "Referer": QUANTALYS_STELLIUM_URL},
-            timeout=30,
+            timeout=60,
         )
         r_compo.raise_for_status()
         old_rows = re.findall(
@@ -1615,16 +1700,19 @@ def fetch_and_save_quantalys_top10_csv(
             r_compo.text,
             re.S,
         )
-        if old_rows:
+        existing_ids = {int(pid) for pid, _, _, _ in old_rows}
+        rows_to_delete = [r for r in old_rows if int(r[0]) not in desired_ids]
+        for i in range(0, len(rows_to_delete), chunk_size):
+            batch_del = rows_to_delete[i : i + chunk_size]
             lst_to_delete = [
                 {
                     "ID_Produit": int(pid),
                     "cTypeFinancialItem": ptype,
                     "cClasseFinancialItem": pcls,
                 }
-                for pid, ptype, pcls, _ in old_rows
+                for pid, ptype, pcls, _ in batch_del
             ]
-            lst_poches = [int(poche) for _, _, _, poche in old_rows]
+            lst_poches = [int(poche) for _, _, _, poche in batch_del]
             r_del = sess.post(
                 f"{QUANTALYS_BASE_URL}/Portefeuille/DeleteProduits",
                 json={
@@ -1632,14 +1720,11 @@ def fetch_and_save_quantalys_top10_csv(
                     "lstProduitsToDelete": lst_to_delete,
                     "lstIdsPoche": lst_poches,
                 },
-                headers={
-                    "X-Requested-With": "XMLHttpRequest",
-                    "Content-Type": "application/json; charset=UTF-8",
-                    "Referer": QUANTALYS_STELLIUM_URL,
-                },
-                timeout=60,
+                headers=json_ajax_headers,
+                timeout=180,
             )
             r_del.raise_for_status()
+        products_to_add = [p for p in unique_products if int(p["ID_Produit"]) not in existing_ids]
     else:
         create_payload = {
             "sNom": allocation_name.strip(),
@@ -1663,56 +1748,48 @@ def fetch_and_save_quantalys_top10_csv(
             f"{QUANTALYS_BASE_URL}/Portefeuille/CreationManuelle",
             json=create_payload,
             headers={**ajax_headers, "Content-Type": "application/json; charset=UTF-8"},
-            timeout=30,
+            timeout=60,
         )
         r_create.raise_for_status()
         create_data = r_create.json() or {}
         if not create_data.get("ID_Port"):
             raise RuntimeError(f"Échec de la création de l'allocation Quantalys : {r_create.text[:300]}")
         id_port = int(create_data["ID_Port"])
+        products_to_add = list(unique_products)
 
-    # Ajouter tous les fonds résolus dans l'allocation
-    lst_produits_add = [
-        {
-            "ID_Produit": p["ID_Produit"],
-            "cTypeFinancialItem": p["cTypeFinancialItem"],
-            "cClasseFinancialItem": p["cClasseFinancialItem"],
-            "nModeCalcul": 0,
-        }
-        for p in unique_products
-    ]
-    r_add = sess.post(
-        f"{QUANTALYS_BASE_URL}/Portefeuille/AddProduits",
-        json={"id": id_port, "lstProduits": lst_produits_add},
-        headers={
-            "X-Requested-With": "XMLHttpRequest",
-            "Content-Type": "application/json; charset=UTF-8",
-            "Referer": QUANTALYS_STELLIUM_URL,
-        },
-        timeout=90,
+    # Ajouter uniquement les fonds manquants par lots de 25 pour éviter les timeouts serveur
+    for i in range(0, len(products_to_add), chunk_size):
+        batch_add = products_to_add[i : i + chunk_size]
+        lst_produits_add = [
+            {
+                "ID_Produit": p["ID_Produit"],
+                "cTypeFinancialItem": p["cTypeFinancialItem"],
+                "cClasseFinancialItem": p["cClasseFinancialItem"],
+                "nModeCalcul": 0,
+            }
+            for p in batch_add
+        ]
+        r_add = sess.post(
+            f"{QUANTALYS_BASE_URL}/Portefeuille/AddProduits",
+            json={"id": id_port, "lstProduits": lst_produits_add},
+            headers=json_ajax_headers,
+            timeout=180,
+        )
+        r_add.raise_for_status()
+
+    r_compo2 = sess.get(
+        f"{QUANTALYS_BASE_URL}/Portefeuille/ReloadTableauComposition",
+        params={"id": id_port},
+        headers={"X-Requested-With": "XMLHttpRequest", "Referer": QUANTALYS_STELLIUM_URL},
+        timeout=60,
     )
-    r_add.raise_for_status()
-
+    r_compo2.raise_for_status()
     added_rows = re.findall(
         r'class="text-vertical-middle js-ventilation-item"\s+data-produit-id="(\d+)"\s+'
         r'data-produit-type="([^"]+)"\s+data-produit-classe="([^"]+)"',
-        r_add.text,
+        r_compo2.text,
         re.S,
     )
-    if not added_rows:
-        r_compo2 = sess.get(
-            f"{QUANTALYS_BASE_URL}/Portefeuille/ReloadTableauComposition",
-            params={"id": id_port},
-            headers={"X-Requested-With": "XMLHttpRequest", "Referer": QUANTALYS_STELLIUM_URL},
-            timeout=30,
-        )
-        r_compo2.raise_for_status()
-        added_rows = re.findall(
-            r'class="text-vertical-middle js-ventilation-item"\s+data-produit-id="(\d+)"\s+'
-            r'data-produit-type="([^"]+)"\s+data-produit-classe="([^"]+)"',
-            r_compo2.text,
-            re.S,
-        )
 
     if not added_rows:
         raise RuntimeError("Aucun produit n'a pu être ajouté dans l'allocation Quantalys Optimiz-Portfolio.")
@@ -1751,12 +1828,8 @@ def fetch_and_save_quantalys_top10_csv(
     r_upd = sess.post(
         f"{QUANTALYS_BASE_URL}/Portefeuille/UpdateProduitMontantAndPoids",
         json={"idPort": id_port, "listProduits": list_produits_weights},
-        headers={
-            "X-Requested-With": "XMLHttpRequest",
-            "Content-Type": "application/json; charset=UTF-8",
-            "Referer": QUANTALYS_STELLIUM_URL,
-        },
-        timeout=60,
+        headers=json_ajax_headers,
+        timeout=180,
     )
     r_upd.raise_for_status()
 
@@ -1764,7 +1837,7 @@ def fetch_and_save_quantalys_top10_csv(
         f"{QUANTALYS_BASE_URL}/Stellium/Allocation/RemoveFromCache",
         params={"portfolioId": id_port},
         headers=ajax_headers,
-        timeout=30,
+        timeout=60,
     )
 
     _notify(6, total_steps, "Téléchargement de l'historique des performances (CSV)...")
@@ -1772,7 +1845,7 @@ def fetch_and_save_quantalys_top10_csv(
     sess.get(
         f"{QUANTALYS_BASE_URL}/Portefeuille/Synthese/{id_port}",
         headers={"Referer": QUANTALYS_STELLIUM_URL},
-        timeout=60,
+        timeout=180,
     )
     dt_visu = datetime.now().strftime("%m/%d/%Y 00:00:00")
     r_exp = sess.get(
@@ -1785,7 +1858,7 @@ def fetch_and_save_quantalys_top10_csv(
             "currency": "EUR",
         },
         headers={"Referer": f"{QUANTALYS_BASE_URL}/Portefeuille/Synthese/{id_port}"},
-        timeout=90,
+        timeout=180,
     )
     r_exp.raise_for_status()
 
@@ -1835,6 +1908,9 @@ def fetch_and_save_quantalys_top10_csv(
         "allocation_id": id_port,
         "allocation_name": allocation_name.strip(),
         "source_supports_file": extracted["source_file"],
+        "portfolio_unique_count": extracted.get("portfolio_unique_count", 0),
+        "include_model_lists": include_model_lists,
+        "model_lists_added_count": extracted.get("model_lists_added_count", 0),
         "unique_products_count": len(added_rows),
         "resolved_funds": resolution["resolved_funds"],
         "alias_mappings": resolution["alias_mappings"],
@@ -1844,6 +1920,682 @@ def fetch_and_save_quantalys_top10_csv(
         "min_portfolio_date": min_date_str,
         "max_portfolio_date": max_date_str,
     }
+
+
+def push_quantalys_model_allocation(
+    username: str,
+    password: str,
+    allocation_name: str,
+    funds: list[dict],
+    equal_weight: bool = False,
+    id_contrat: int | None = None,
+    contrat_name: str = "",
+    progress_callback=None,
+    timeout: int = 60,
+) -> dict:
+    """
+    Crée ou met à jour une allocation modèle personnalisée sur Quantalys Optimiz-Portfolio
+    à partir d'une liste de supports (`Code ISIN`, `Nom`, `Type`, `Poids (%)`).
+    """
+    def _notify(step: int, total_steps: int, message: str) -> None:
+        if progress_callback:
+            progress_callback(step, total_steps, message)
+
+    clean_name = str(allocation_name or "").strip()
+    if not clean_name:
+        raise ValueError("Le nom de l'allocation modèle (--allocation-name / --nom) est requis.")
+
+    dedup_by_isin: dict[str, dict] = {}
+    for entry in (funds or []):
+        if not isinstance(entry, dict):
+            continue
+        isin_u = str(
+            entry.get("Code ISIN") or entry.get("isin") or entry.get("code_isin") or ""
+        ).strip().upper()
+        if not isin_u:
+            continue
+        nom = str(entry.get("Nom") or entry.get("nom") or entry.get("support") or isin_u).strip()
+        typ = str(entry.get("Type") or entry.get("type") or "OPC").strip() or "OPC"
+        raw_w = entry.get("Poids (%)")
+        if raw_w is None:
+            raw_w = entry.get("poids_pct", entry.get("pourcentage", entry.get("pct", entry.get("poids", 0.0))))
+        try:
+            w_val = max(0.0, float(str(raw_w).replace(",", "."))) if raw_w is not None else 0.0
+        except (TypeError, ValueError):
+            w_val = 0.0
+
+        if isin_u in dedup_by_isin:
+            dedup_by_isin[isin_u]["poids_pct"] += w_val
+        else:
+            dedup_by_isin[isin_u] = {
+                "code_isin": isin_u,
+                "support": nom,
+                "type": typ,
+                "poids_pct": w_val,
+            }
+
+    target_funds = list(dedup_by_isin.values())
+    if not target_funds:
+        raise ValueError("Aucun support avec code ISIN valide fourni pour l'allocation Quantalys.")
+
+    total_steps = 5
+    _notify(1, total_steps, "Authentification CAS sur Quantalys Optimiz-Portfolio...")
+    sess = authenticate_quantalys(username, password, timeout=timeout)
+
+    _notify(2, total_steps, f"Résolution de {len(target_funds)} support(s) dans Quantalys...")
+    resolution = _resolve_quantalys_products(sess, target_funds, timeout=timeout)
+    unique_products = resolution["unique_products"]
+    if not unique_products:
+        raise RuntimeError("Aucun support n'a pu être résolu dans le référentiel Quantalys Optimiz-Portfolio.")
+
+    weight_by_pid: dict[int, float] = {}
+    meta_by_pid: dict[int, dict[str, str]] = {}
+    for rf in resolution["resolved_funds"]:
+        pid = int(rf["id_produit"])
+        orig_isin = str(rf.get("code_isin_portefeuille") or "").strip().upper()
+        w_orig = float((dedup_by_isin.get(orig_isin) or {}).get("poids_pct") or 0.0)
+        weight_by_pid[pid] = weight_by_pid.get(pid, 0.0) + w_orig
+        if pid not in meta_by_pid:
+            meta_by_pid[pid] = {
+                "isin": str(rf.get("code_isin_quantalys") or orig_isin).strip().upper(),
+                "nom": str(rf.get("nom_quantalys") or rf.get("support_portefeuille") or orig_isin).strip(),
+            }
+
+    bassin_int = int(id_contrat) if (id_contrat is not None and int(id_contrat) > 0) else -1
+    bassin_str = str(bassin_int)
+
+    ajax_headers = {
+        "X-Requested-With": "XMLHttpRequest",
+        "Accept": "application/json, text/javascript, */*; q=0.01",
+        "Referer": QUANTALYS_STELLIUM_URL,
+    }
+
+    _notify(3, total_steps, f"Création / mise à jour de l'allocation « {clean_name} »...")
+    r_list = sess.post(
+        f"{QUANTALYS_BASE_URL}/Stellium/Allocation/List",
+        data={"draw": 1, "start": 0, "length": 200, "Nom": ""},
+        headers=ajax_headers,
+        timeout=30,
+    )
+    r_list.raise_for_status()
+    alloc_items = (r_list.json() or {}).get("data") or []
+    target_name_norm = clean_name.lower()
+    existing_alloc = next(
+        (
+            a
+            for a in alloc_items
+            if a.get("isMine") and str(a.get("sNom") or "").strip().lower() == target_name_norm
+        ),
+        None,
+    )
+
+    if existing_alloc:
+        mode = "updated"
+        id_port = int(existing_alloc["ID_Port"])
+        r_meta = sess.post(
+            f"{QUANTALYS_BASE_URL}/Stellium/Allocation/UpdateAllocationNameAndContrat",
+            json={"ID_Port": id_port, "sNom": clean_name, "ID_Bassin": bassin_str},
+            headers={**ajax_headers, "Content-Type": "application/json; charset=UTF-8"},
+            timeout=30,
+        )
+        r_meta.raise_for_status()
+
+        r_compo = sess.get(
+            f"{QUANTALYS_BASE_URL}/Portefeuille/ReloadTableauComposition",
+            params={"id": id_port},
+            headers={"X-Requested-With": "XMLHttpRequest", "Referer": QUANTALYS_STELLIUM_URL},
+            timeout=30,
+        )
+        r_compo.raise_for_status()
+        old_rows = re.findall(
+            r'class="text-vertical-middle js-ventilation-item"\s+data-produit-id="(\d+)"\s+'
+            r'data-produit-type="([^"]+)"\s+data-produit-classe="([^"]+)"[^>]*?'
+            r'data-produit-poche="(\d+)"',
+            r_compo.text,
+            re.S,
+        )
+        if old_rows:
+            lst_to_delete = [
+                {
+                    "ID_Produit": int(pid),
+                    "cTypeFinancialItem": ptype,
+                    "cClasseFinancialItem": pcls,
+                }
+                for pid, ptype, pcls, _ in old_rows
+            ]
+            lst_poches = [int(poche) for _, _, _, poche in old_rows]
+            r_del = sess.post(
+                f"{QUANTALYS_BASE_URL}/Portefeuille/DeleteProduits",
+                json={
+                    "id": id_port,
+                    "lstProduitsToDelete": lst_to_delete,
+                    "lstIdsPoche": lst_poches,
+                },
+                headers={
+                    "X-Requested-With": "XMLHttpRequest",
+                    "Content-Type": "application/json; charset=UTF-8",
+                    "Referer": QUANTALYS_STELLIUM_URL,
+                },
+                timeout=timeout,
+            )
+            r_del.raise_for_status()
+    else:
+        mode = "created"
+        create_payload = {
+            "sNom": clean_name,
+            "sTypePtf": "model",
+            "sIdEnveloppe": "-1",
+            "sCurrency": "EUR",
+            "sTypeCreation": "poids",
+            "sEnveloppe": "",
+            "bFraisRecurrent": "",
+            "sFreqPrelevement": "",
+            "dtOuverture": None,
+            "sNumero": "",
+            "nFrais": None,
+            "sCptCible": [],
+            "SRRI": "",
+            "sNomCptTitre": "",
+            "nFraisEntree": None,
+            "nFraisArbitrage": None,
+        }
+        r_create = sess.post(
+            f"{QUANTALYS_BASE_URL}/Portefeuille/CreationManuelle",
+            json=create_payload,
+            headers={**ajax_headers, "Content-Type": "application/json; charset=UTF-8"},
+            timeout=30,
+        )
+        r_create.raise_for_status()
+        create_data = r_create.json() or {}
+        if not create_data.get("ID_Port"):
+            raise RuntimeError(f"Échec de la création de l'allocation Quantalys : {r_create.text[:300]}")
+        id_port = int(create_data["ID_Port"])
+        if bassin_int > 0:
+            r_meta = sess.post(
+                f"{QUANTALYS_BASE_URL}/Stellium/Allocation/UpdateAllocationNameAndContrat",
+                json={"ID_Port": id_port, "sNom": clean_name, "ID_Bassin": bassin_str},
+                headers={**ajax_headers, "Content-Type": "application/json; charset=UTF-8"},
+                timeout=30,
+            )
+            r_meta.raise_for_status()
+
+    _notify(4, total_steps, f"Ajout de {len(unique_products)} support(s) dans l'allocation #{id_port}...")
+    lst_produits_add = [
+        {
+            "ID_Produit": p["ID_Produit"],
+            "cTypeFinancialItem": p["cTypeFinancialItem"],
+            "cClasseFinancialItem": p["cClasseFinancialItem"],
+            "nModeCalcul": 0,
+        }
+        for p in unique_products
+    ]
+    r_add = sess.post(
+        f"{QUANTALYS_BASE_URL}/Portefeuille/AddProduits",
+        json={"id": id_port, "lstProduits": lst_produits_add},
+        headers={
+            "X-Requested-With": "XMLHttpRequest",
+            "Content-Type": "application/json; charset=UTF-8",
+            "Referer": QUANTALYS_STELLIUM_URL,
+        },
+        timeout=max(timeout, 90),
+    )
+    r_add.raise_for_status()
+
+    row_pattern = (
+        r'class="text-vertical-middle js-ventilation-item"\s+data-produit-id="(\d+)"\s+'
+        r'data-produit-type="([^"]+)"\s+data-produit-classe="([^"]+)"'
+    )
+    added_rows = re.findall(row_pattern, r_add.text, re.S)
+    if not added_rows:
+        r_compo2 = sess.get(
+            f"{QUANTALYS_BASE_URL}/Portefeuille/ReloadTableauComposition",
+            params={"id": id_port},
+            headers={"X-Requested-With": "XMLHttpRequest", "Referer": QUANTALYS_STELLIUM_URL},
+            timeout=30,
+        )
+        r_compo2.raise_for_status()
+        added_rows = re.findall(row_pattern, r_compo2.text, re.S)
+
+    if not added_rows:
+        raise RuntimeError("Aucun produit n'a pu être ajouté dans l'allocation Quantalys Optimiz-Portfolio.")
+
+    # Déduplication défensive des lignes ajoutées par ID_Produit
+    dedup_added: list[tuple[str, str, str]] = []
+    added_pids: set[int] = set()
+    for pid_s, ptype, pcls in added_rows:
+        pid_i = int(pid_s)
+        if pid_i not in added_pids:
+            added_pids.add(pid_i)
+            dedup_added.append((pid_s, ptype, pcls))
+
+    not_added_funds = [
+        {
+            "id_produit": int(p["ID_Produit"]),
+            "isin": str(p.get("sCodeISIN") or "").strip().upper(),
+            "nom": str(p.get("sNom") or "").strip(),
+        }
+        for p in unique_products
+        if int(p["ID_Produit"]) not in added_pids
+    ]
+
+    n_added = len(dedup_added)
+    raw_weights = [float(weight_by_pid.get(int(pid_s), 0.0)) for pid_s, _, _ in dedup_added]
+    use_equal = bool(equal_weight) or sum(raw_weights) <= 0.0
+    if use_equal:
+        base_bp = 10000 // n_added
+        rem_bp = 10000 - (base_bp * n_added)
+        bps = [base_bp + (1 if idx < rem_bp else 0) for idx in range(n_added)]
+    else:
+        total_raw = sum(raw_weights)
+        bps = [int(round(w / total_raw * 10000.0)) for w in raw_weights]
+        diff_bp = 10000 - sum(bps)
+        if diff_bp != 0:
+            idx_max = max(range(n_added), key=lambda i: raw_weights[i])
+            bps[idx_max] += diff_bp
+
+    _notify(
+        5,
+        total_steps,
+        f"Application des pondérations ({'équipondéré' if use_equal else 'pondérations fournies'}) sur {n_added} support(s)...",
+    )
+    list_produits_weights = []
+    produits_out = []
+    for (pid_s, ptype, pcls), bp in zip(dedup_added, bps):
+        pid_i = int(pid_s)
+        meta = meta_by_pid.get(pid_i, {})
+        list_produits_weights.append(
+            {
+                "cProduit": {
+                    "cProduitIdentifier": {
+                        "ID_Produit": pid_i,
+                        "cTypeFinancialItem": ptype,
+                        "cClasseFinancialItem": pcls,
+                    },
+                    "sNom": "",
+                    "sCodeISIN": "",
+                    "sCurrency": "",
+                    "nNbEtoile": 0,
+                    "nSRRI": 0,
+                    "cGroupeCat": 0,
+                },
+                "nPoids": round(bp / 10000.0, 6),
+                "nMontant": 0,
+            }
+        )
+        produits_out.append(
+            {
+                "id_produit": pid_i,
+                "isin": meta.get("isin", ""),
+                "nom": meta.get("nom", ""),
+                "poids_pct": round(bp / 100.0, 2),
+            }
+        )
+
+    r_upd = sess.post(
+        f"{QUANTALYS_BASE_URL}/Portefeuille/UpdateProduitMontantAndPoids",
+        json={"idPort": id_port, "listProduits": list_produits_weights},
+        headers={
+            "X-Requested-With": "XMLHttpRequest",
+            "Content-Type": "application/json; charset=UTF-8",
+            "Referer": QUANTALYS_STELLIUM_URL,
+        },
+        timeout=timeout,
+    )
+    r_upd.raise_for_status()
+
+    sess.get(
+        f"{QUANTALYS_BASE_URL}/Stellium/Allocation/RemoveFromCache",
+        params={"portfolioId": id_port},
+        headers=ajax_headers,
+        timeout=30,
+    )
+    synth_url = f"{QUANTALYS_BASE_URL}/Portefeuille/Synthese/{id_port}"
+    sess.get(synth_url, headers={"Referer": QUANTALYS_STELLIUM_URL}, timeout=timeout)
+
+    return {
+        "mode": mode,
+        "allocation_id": id_port,
+        "allocation_name": clean_name,
+        "url": synth_url,
+        "id_contrat": bassin_int,
+        "equipondere": use_equal,
+        "requested_count": len(target_funds),
+        "resolved_count": len(unique_products),
+        "added_count": n_added,
+        "unresolved_count": len(resolution["unresolved_funds"]),
+        "unresolved_funds": resolution["unresolved_funds"],
+        "not_added_count": len(not_added_funds),
+        "not_added_funds": not_added_funds,
+        "poids_total_pct": round(sum(bps) / 100.0, 2),
+        "produits": produits_out,
+    }
+
+
+def fetch_quantalys_model_list_history(
+    username: str,
+    password: str,
+    funds: list[dict],
+    list_id: str,
+    list_name: str = "",
+    allocation_name: str = "Analyse Liste Type (Auto)",
+    save_dir: Path | None = None,
+    progress_callback=None,
+    timeout: int = 60,
+) -> dict:
+    """Récupère l'historique des performances journalières d'une liste de fonds type via Optimiz-Portfolio.
+
+    Crée ou réutilise une allocation modèle dédiée (`allocation_name`), y place les supports résolus
+    en iso-weight, télécharge `ExportPerfs` en CSV et sauvegarde `<slug>.csv` + `<slug>.meta.json`
+    dans `save_dir` (par défaut `REAL_DATA_FONDS_MODELES_DIR`), sans modifier `Export_Top_10_test.csv`.
+    """
+    def _notify(step: int, total_steps: int, message: str) -> None:
+        if progress_callback:
+            progress_callback(step, total_steps, message)
+
+    clean_alloc_name = str(allocation_name or "").strip() or "Analyse Liste Type (Auto)"
+    dedup_by_isin: dict[str, dict] = {}
+    for entry in (funds or []):
+        if not isinstance(entry, dict):
+            continue
+        isin_u = str(
+            entry.get("Code ISIN") or entry.get("isin") or entry.get("code_isin") or ""
+        ).strip().upper()
+        if not isin_u:
+            continue
+        nom = str(entry.get("Nom") or entry.get("nom") or entry.get("support") or isin_u).strip()
+        typ = str(entry.get("Type") or entry.get("type") or "OPC").strip() or "OPC"
+        if isin_u not in dedup_by_isin:
+            dedup_by_isin[isin_u] = {
+                "code_isin": isin_u,
+                "support": nom,
+                "type": typ,
+            }
+
+    target_funds = list(dedup_by_isin.values())
+    if not target_funds:
+        raise ValueError("Aucun support avec code ISIN valide fourni pour la récupération historique Quantalys.")
+
+    total_steps = 6
+    _notify(1, total_steps, "Authentification CAS sur Quantalys Optimiz-Portfolio...")
+    sess = authenticate_quantalys(username, password, timeout=timeout)
+
+    _notify(2, total_steps, f"Résolution de {len(target_funds)} support(s) dans Quantalys...")
+    resolution = _resolve_quantalys_products(sess, target_funds, timeout=timeout)
+    unique_products = resolution["unique_products"]
+    if not unique_products:
+        raise RuntimeError("Aucun support n'a pu être résolu dans le référentiel Quantalys Optimiz-Portfolio.")
+
+    ajax_headers = {
+        "X-Requested-With": "XMLHttpRequest",
+        "Accept": "application/json, text/javascript, */*; q=0.01",
+        "Referer": QUANTALYS_STELLIUM_URL,
+    }
+
+    _notify(3, total_steps, f"Préparation de l'allocation modèle « {clean_alloc_name} »...")
+    r_list = sess.post(
+        f"{QUANTALYS_BASE_URL}/Stellium/Allocation/List",
+        data={"draw": 1, "start": 0, "length": 200, "Nom": ""},
+        headers=ajax_headers,
+        timeout=30,
+    )
+    r_list.raise_for_status()
+    alloc_items = (r_list.json() or {}).get("data") or []
+    target_name_norm = clean_alloc_name.lower()
+    existing_alloc = next(
+        (
+            a
+            for a in alloc_items
+            if a.get("isMine") and str(a.get("sNom") or "").strip().lower() == target_name_norm
+        ),
+        None,
+    )
+
+    if existing_alloc:
+        id_port = int(existing_alloc["ID_Port"])
+        r_compo = sess.get(
+            f"{QUANTALYS_BASE_URL}/Portefeuille/ReloadTableauComposition",
+            params={"id": id_port},
+            headers={"X-Requested-With": "XMLHttpRequest", "Referer": QUANTALYS_STELLIUM_URL},
+            timeout=30,
+        )
+        r_compo.raise_for_status()
+        old_rows = re.findall(
+            r'class="text-vertical-middle js-ventilation-item"\s+data-produit-id="(\d+)"\s+'
+            r'data-produit-type="([^"]+)"\s+data-produit-classe="([^"]+)"[^>]*?'
+            r'data-produit-poche="(\d+)"',
+            r_compo.text,
+            re.S,
+        )
+        if old_rows:
+            lst_to_delete = [
+                {
+                    "ID_Produit": int(pid),
+                    "cTypeFinancialItem": ptype,
+                    "cClasseFinancialItem": pcls,
+                }
+                for pid, ptype, pcls, _ in old_rows
+            ]
+            lst_poches = [int(poche) for _, _, _, poche in old_rows]
+            r_del = sess.post(
+                f"{QUANTALYS_BASE_URL}/Portefeuille/DeleteProduits",
+                json={
+                    "id": id_port,
+                    "lstProduitsToDelete": lst_to_delete,
+                    "lstIdsPoche": lst_poches,
+                },
+                headers={
+                    "X-Requested-With": "XMLHttpRequest",
+                    "Content-Type": "application/json; charset=UTF-8",
+                    "Referer": QUANTALYS_STELLIUM_URL,
+                },
+                timeout=timeout,
+            )
+            r_del.raise_for_status()
+    else:
+        create_payload = {
+            "sNom": clean_alloc_name,
+            "sTypePtf": "model",
+            "sIdEnveloppe": "-1",
+            "sCurrency": "EUR",
+            "sTypeCreation": "poids",
+            "sEnveloppe": "",
+            "bFraisRecurrent": "",
+            "sFreqPrelevement": "",
+            "dtOuverture": None,
+            "sNumero": "",
+            "nFrais": None,
+            "sCptCible": [],
+            "SRRI": "",
+            "sNomCptTitre": "",
+            "nFraisEntree": None,
+            "nFraisArbitrage": None,
+        }
+        r_create = sess.post(
+            f"{QUANTALYS_BASE_URL}/Portefeuille/CreationManuelle",
+            json=create_payload,
+            headers={**ajax_headers, "Content-Type": "application/json; charset=UTF-8"},
+            timeout=30,
+        )
+        r_create.raise_for_status()
+        create_data = r_create.json() or {}
+        if not create_data.get("ID_Port"):
+            raise RuntimeError(f"Échec de la création de l'allocation Quantalys : {r_create.text[:300]}")
+        id_port = int(create_data["ID_Port"])
+
+    _notify(4, total_steps, f"Ajout de {len(unique_products)} support(s) dans l'allocation #{id_port}...")
+    lst_produits_add = [
+        {
+            "ID_Produit": p["ID_Produit"],
+            "cTypeFinancialItem": p["cTypeFinancialItem"],
+            "cClasseFinancialItem": p["cClasseFinancialItem"],
+            "nModeCalcul": 0,
+        }
+        for p in unique_products
+    ]
+    r_add = sess.post(
+        f"{QUANTALYS_BASE_URL}/Portefeuille/AddProduits",
+        json={"id": id_port, "lstProduits": lst_produits_add},
+        headers={
+            "X-Requested-With": "XMLHttpRequest",
+            "Content-Type": "application/json; charset=UTF-8",
+            "Referer": QUANTALYS_STELLIUM_URL,
+        },
+        timeout=max(timeout, 90),
+    )
+    r_add.raise_for_status()
+
+    row_pattern = (
+        r'class="text-vertical-middle js-ventilation-item"\s+data-produit-id="(\d+)"\s+'
+        r'data-produit-type="([^"]+)"\s+data-produit-classe="([^"]+)"'
+    )
+    added_rows = re.findall(row_pattern, r_add.text, re.S)
+    if not added_rows:
+        r_compo2 = sess.get(
+            f"{QUANTALYS_BASE_URL}/Portefeuille/ReloadTableauComposition",
+            params={"id": id_port},
+            headers={"X-Requested-With": "XMLHttpRequest", "Referer": QUANTALYS_STELLIUM_URL},
+            timeout=30,
+        )
+        r_compo2.raise_for_status()
+        added_rows = re.findall(row_pattern, r_compo2.text, re.S)
+
+    if not added_rows:
+        raise RuntimeError("Aucun produit n'a pu être ajouté dans l'allocation Quantalys Optimiz-Portfolio.")
+
+    dedup_added: list[tuple[str, str, str]] = []
+    added_pids: set[int] = set()
+    for pid_s, ptype, pcls in added_rows:
+        pid_i = int(pid_s)
+        if pid_i not in added_pids:
+            added_pids.add(pid_i)
+            dedup_added.append((pid_s, ptype, pcls))
+
+    n_added = len(dedup_added)
+    _notify(
+        5,
+        total_steps,
+        f"Application de la pondération iso-weight ({100.0 / n_added:.2f} % par fonds)...",
+    )
+    base_bp = 10000 // n_added
+    rem_bp = 10000 - (base_bp * n_added)
+    list_produits_weights = []
+    for idx, (pid_s, ptype, pcls) in enumerate(dedup_added):
+        bp = base_bp + (1 if idx < rem_bp else 0)
+        list_produits_weights.append(
+            {
+                "cProduit": {
+                    "cProduitIdentifier": {
+                        "ID_Produit": int(pid_s),
+                        "cTypeFinancialItem": ptype,
+                        "cClasseFinancialItem": pcls,
+                    },
+                    "sNom": "",
+                    "sCodeISIN": "",
+                    "sCurrency": "",
+                    "nNbEtoile": 0,
+                    "nSRRI": 0,
+                    "cGroupeCat": 0,
+                },
+                "nPoids": round(bp / 10000.0, 6),
+                "nMontant": 0,
+            }
+        )
+
+    r_upd = sess.post(
+        f"{QUANTALYS_BASE_URL}/Portefeuille/UpdateProduitMontantAndPoids",
+        json={"idPort": id_port, "listProduits": list_produits_weights},
+        headers={
+            "X-Requested-With": "XMLHttpRequest",
+            "Content-Type": "application/json; charset=UTF-8",
+            "Referer": QUANTALYS_STELLIUM_URL,
+        },
+        timeout=timeout,
+    )
+    r_upd.raise_for_status()
+
+    sess.get(
+        f"{QUANTALYS_BASE_URL}/Stellium/Allocation/RemoveFromCache",
+        params={"portfolioId": id_port},
+        headers=ajax_headers,
+        timeout=30,
+    )
+
+    _notify(6, total_steps, "Téléchargement de l'historique des performances (CSV)...")
+    sess.get(
+        f"{QUANTALYS_BASE_URL}/Portefeuille/Synthese/{id_port}",
+        headers={"Referer": QUANTALYS_STELLIUM_URL},
+        timeout=timeout,
+    )
+    dt_visu = datetime.now().strftime("%m/%d/%Y 00:00:00")
+    r_exp = sess.get(
+        f"{QUANTALYS_BASE_URL}/Portefeuille/ExportPerfs",
+        params={
+            "Areas": "Portefeuille",
+            "ID_Port": id_port,
+            "cTypeFinancialItem": "PORTEFEUILLE",
+            "dtVisualisation": dt_visu,
+            "currency": "EUR",
+        },
+        headers={"Referer": f"{QUANTALYS_BASE_URL}/Portefeuille/Synthese/{id_port}"},
+        timeout=max(timeout, 90),
+    )
+    r_exp.raise_for_status()
+
+    raw_csv_bytes = r_exp.content
+    csv_text = raw_csv_bytes.decode("utf-8-sig", errors="replace")
+    if not csv_text.startswith("Code ISIN;"):
+        raise RuntimeError(
+            f"Le contenu téléchargé depuis Quantalys n'est pas un export CSV valide : {csv_text[:200]}"
+        )
+
+    csv_text, alias_rows_added = _append_alias_isin_rows_to_csv(csv_text, resolution["alias_mappings"])
+
+    target_dir = Path(save_dir) if save_dir is not None else Path(REAL_DATA_FONDS_MODELES_DIR)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", str(list_id or "").strip()).strip("_") or "liste"
+    csv_path = target_dir / f"{slug}.csv"
+    meta_path = target_dir / f"{slug}.meta.json"
+
+    encoded_bytes = csv_text.encode("latin-1", errors="replace")
+    csv_path.write_bytes(encoded_bytes)
+
+    lines = csv_text.splitlines()
+    all_dates: list[datetime] = []
+    for line in lines[1:]:
+        parts = line.split(";")
+        if len(parts) >= 4:
+            isin_col = parts[0].strip().upper()
+            if isin_col in ("", "PORTEFEUILLE", "AA"):
+                continue
+            try:
+                all_dates.append(datetime.strptime(parts[3].strip(), "%d/%m/%Y"))
+            except ValueError:
+                pass
+
+    min_date_str = min(all_dates).strftime("%d/%m/%Y") if all_dates else None
+    max_date_str = max(all_dates).strftime("%d/%m/%Y") if all_dates else None
+
+    result = {
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+        "list_id": str(list_id or slug),
+        "list_name": str(list_name or "").strip(),
+        "allocation_id": id_port,
+        "allocation_name": clean_alloc_name,
+        "csv_path": str(csv_path),
+        "file_path": str(csv_path),
+        "meta_path": str(meta_path),
+        "size_bytes": len(encoded_bytes),
+        "line_count": len(lines),
+        "unique_products_count": n_added,
+        "resolved_funds": resolution["resolved_funds"],
+        "unresolved_funds": resolution["unresolved_funds"],
+        "alias_mappings": resolution["alias_mappings"],
+        "alias_rows_added": alias_rows_added,
+        "min_date": min_date_str,
+        "max_date": max_date_str,
+    }
+    meta_path.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return result
 
 
 def _normalize_fund_label(text: str) -> str:
@@ -2035,6 +2787,7 @@ def _quantalys_open_projection(
     sess: requests.Session,
     id_port_origin: int,
     timeout: int = 90,
+    nature_operation: str = "VersementComplementaire",
 ) -> dict:
     """
     Ouvre un portefeuille de projection à partir de `id_port_origin` et lit son en-tête
@@ -2075,7 +2828,7 @@ def _quantalys_open_projection(
                 "TotalDinvest": 0,
                 "TotalInvest": 0,
                 "TotalSituationCible": 0,
-                "NatureOperation": "VersementComplementaire",
+                "NatureOperation": nature_operation,
                 "Fees": 0,
             },
         },
@@ -2186,6 +2939,269 @@ def import_quantalys_contract_allocation(
     finally:
         if id_port_tmp > 0:
             _quantalys_delete_projected_portefeuille(sess, id_port_tmp)
+
+
+def _query_quantalys_contract_funds_status(
+    sess: requests.Session,
+    isins: list[str],
+    id_contrat: int,
+    timeout: int = 45,
+) -> dict[str, str]:
+    """
+    Vérifie sur Quantalys Optimiz-Portfolio le statut de commercialisation d'une liste d'ISIN
+    pour un contrat donné (`id_contrat`) :
+    - `"ouvert"` : disponible sur le contrat et ouvert à l'achat / l'arbitrage ;
+    - `"ferme"` : présent sur le contrat mais fermé à la commercialisation / souscription ;
+    - `"indisponible"` : absent du référentiel éligible de ce contrat.
+    """
+    clean_isins: list[str] = []
+    seen_i: set[str] = set()
+    for raw in isins:
+        code = str(raw or "").strip().upper()
+        if code and code not in seen_i:
+            seen_i.add(code)
+            clean_isins.append(code)
+
+    if not clean_isins or int(id_contrat or 0) <= 0:
+        return {}
+
+    cols = ["ID_Produit", "sNom", "sCodeISIN", "bFerme"]
+    headers = {
+        "X-Requested-With": "XMLHttpRequest",
+        "Accept": "application/json, text/javascript, */*; q=0.01",
+        "Referer": QUANTALYS_STELLIUM_URL,
+    }
+
+    def _run_batch(batch: list[str], extra_params: dict[str, str]) -> list[dict]:
+        search_txt = "\n".join(batch)
+        payload: dict[str, str] = {
+            "draw": "1",
+            "start": "0",
+            "length": str(max(200, len(batch) * 2)),
+            "order[0][column]": "1",
+            "order[0][dir]": "asc",
+            "Values.isTypeProduitV2": "true",
+            "Values.sNomOrISIN": search_txt,
+            "sNomOrISIN": search_txt,
+            "Values.isForProposition": "false",
+            "Values.lstContrats[0]": str(int(id_contrat)),
+        }
+        payload.update(extra_params)
+        for idx, col in enumerate(cols):
+            payload[f"columns[{idx}][name]"] = col
+        resp = sess.post(
+            f"{QUANTALYS_BASE_URL}/Recherche/Data",
+            data=payload,
+            headers=headers,
+            timeout=timeout,
+        )
+        resp.raise_for_status()
+        return (resp.json() or {}).get("data") or []
+
+    statuses: dict[str, str] = {code: "indisponible" for code in clean_isins}
+    chunk_size = 80
+    for start in range(0, len(clean_isins), chunk_size):
+        chunk = clean_isins[start : start + chunk_size]
+        rows_open = _run_batch(
+            chunk,
+            {"Values.bOuvertAchat": "false", "Values.bExcludeClosedShares": "true"},
+        )
+        rows_all = _run_batch(chunk, {"Values.bOuvertAchat": "true"})
+
+        open_set = {
+            str(r.get("sCodeISIN") or "").strip().upper()
+            for r in rows_open
+            if str(r.get("sCodeISIN") or "").strip() and r.get("bFerme") is not True
+        }
+        all_set = {
+            str(r.get("sCodeISIN") or "").strip().upper()
+            for r in rows_all
+            if str(r.get("sCodeISIN") or "").strip()
+        }
+
+        for code in chunk:
+            if code in open_set:
+                statuses[code] = "ouvert"
+            elif code in all_set:
+                statuses[code] = "ferme"
+            else:
+                statuses[code] = "indisponible"
+
+    return statuses
+
+
+def check_quantalys_funds_contract_eligibility(
+    username: str,
+    password: str,
+    funds: list[dict],
+    contracts: list[dict],
+    existing_data: dict | None = None,
+    force_resolve_contracts: bool = False,
+    progress_callback=None,
+    timeout: int = 60,
+) -> dict:
+    """
+    Interroge Quantalys Optimiz-Portfolio pour vérifier sur chaque contrat la disponibilité
+    et le statut ouvert/fermé des supports des allocations types.
+    """
+    def _notify(step: int, total: int, message: str) -> None:
+        if progress_callback:
+            progress_callback(step, total, message)
+
+    clean_funds: list[dict[str, str]] = []
+    seen_isins: set[str] = set()
+    for f in (funds or []):
+        isin = str(f.get("isin") or f.get("Code ISIN") or "").strip().upper()
+        nom = str(f.get("nom") or f.get("Nom") or "").strip()
+        if not isin or isin in seen_isins:
+            continue
+        seen_isins.add(isin)
+        clean_funds.append({"isin": isin, "nom": nom or isin})
+
+    clean_contracts: list[dict] = []
+    seen_ctrs: set[str] = set()
+    for c in (contracts or []):
+        lbl = str(c.get("contrat_label") or c.get("Contrat") or "").strip()
+        if not lbl or lbl in seen_ctrs:
+            continue
+        seen_ctrs.add(lbl)
+        clean_contracts.append(
+            {
+                "contrat_label": lbl,
+                "partenaire": str(c.get("partenaire") or c.get("Partenaire") or "").strip(),
+                "enveloppe": str(c.get("enveloppe") or c.get("Enveloppe") or "").strip(),
+                "sample_contract_ref": str(c.get("sample_contract_ref") or "").strip(),
+                "id_contrat": c.get("id_contrat"),
+            }
+        )
+
+    if not clean_contracts:
+        raise ValueError("Aucun contrat distinct fourni pour vérifier l'éligibilité.")
+    if not clean_funds:
+        raise ValueError("Aucun support avec code ISIN à vérifier.")
+
+    existing = existing_data if isinstance(existing_data, dict) else {}
+    existing_contrats = existing.get("contrats") if isinstance(existing.get("contrats"), dict) else {}
+    existing_fonds = existing.get("fonds") if isinstance(existing.get("fonds"), dict) else {}
+
+    total_steps = 1 + len(clean_contracts) * 2
+    _notify(1, total_steps, "Authentification CAS sur Quantalys Optimiz-Portfolio...")
+    sess = authenticate_quantalys(username, password, timeout=timeout)
+
+    contrats_out: dict[str, dict] = {}
+    for c_label, c_meta in existing_contrats.items():
+        if isinstance(c_meta, dict):
+            contrats_out[str(c_label)] = dict(c_meta)
+
+    now_iso = datetime.now().isoformat(timespec="seconds")
+    step_idx = 1
+
+    # 1. Résolution des id_contrat Quantalys
+    resolved_contracts: list[dict] = []
+    for c in clean_contracts:
+        c_label = c["contrat_label"]
+        cached = contrats_out.get(c_label) or {}
+        cached_idc = cached.get("id_contrat") or c.get("id_contrat")
+        try:
+            idc_int = int(cached_idc or 0)
+        except (TypeError, ValueError):
+            idc_int = 0
+
+        step_idx += 1
+        if idc_int > 0 and not force_resolve_contracts:
+            _notify(step_idx, total_steps, f"Contrat « {c_label} » (ID Quantalys en cache : {idc_int})...")
+            contrats_out[c_label] = {
+                "id_contrat": idc_int,
+                "nom_contrat_quantalys": str(cached.get("nom_contrat_quantalys") or c_label),
+                "partenaire": c["partenaire"] or str(cached.get("partenaire") or ""),
+                "enveloppe": c["enveloppe"] or str(cached.get("enveloppe") or ""),
+                "sample_contract_ref": c["sample_contract_ref"] or str(cached.get("sample_contract_ref") or ""),
+            }
+            resolved_contracts.append({"contrat_label": c_label, "id_contrat": idc_int})
+            continue
+
+        sample_ref = c["sample_contract_ref"]
+        if not sample_ref:
+            raise ValueError(
+                f"Impossible de résoudre l'ID Quantalys du contrat « {c_label} » sans numéro de contrat exemple."
+            )
+        _notify(step_idx, total_steps, f"Résolution du bassin Quantalys pour « {c_label} » ({sample_ref})...")
+        imported = _quantalys_import_contract(sess, sample_ref, timeout=timeout)
+        idc_int = int(imported.get("id_contrat") or 0)
+        if idc_int <= 0:
+            raise RuntimeError(f"Identifiant Quantalys introuvable pour le contrat « {c_label} » ({sample_ref}).")
+        contrats_out[c_label] = {
+            "id_contrat": idc_int,
+            "nom_contrat_quantalys": str(imported.get("nom_contrat") or c_label),
+            "partenaire": c["partenaire"],
+            "enveloppe": c["enveloppe"],
+            "sample_contract_ref": sample_ref,
+        }
+        resolved_contracts.append({"contrat_label": c_label, "id_contrat": idc_int})
+
+    # 2. Contrôle des ISIN contrat par contrat
+    fonds_out: dict[str, dict] = {}
+    for k_isin, k_meta in existing_fonds.items():
+        if isinstance(k_meta, dict):
+            fonds_out[str(k_isin).strip().upper()] = {
+                "nom": str(k_meta.get("nom") or k_isin),
+                "statuts": dict(k_meta.get("statuts") or {}),
+                "checked_at": str(k_meta.get("checked_at") or ""),
+            }
+
+    target_isins = [f["isin"] for f in clean_funds]
+    for f in clean_funds:
+        cur = fonds_out.get(f["isin"], {"nom": f["nom"], "statuts": {}, "checked_at": now_iso})
+        cur["nom"] = f["nom"] or cur.get("nom") or f["isin"]
+        cur["checked_at"] = now_iso
+        fonds_out[f["isin"]] = cur
+
+    for rc in resolved_contracts:
+        c_label = rc["contrat_label"]
+        idc_int = rc["id_contrat"]
+        step_idx += 1
+        _notify(
+            step_idx,
+            total_steps,
+            f"Vérification de {len(target_isins)} support(s) sur « {c_label} » (ID {idc_int})...",
+        )
+        statuses_map = _query_quantalys_contract_funds_status(
+            sess,
+            target_isins,
+            id_contrat=idc_int,
+            timeout=timeout,
+        )
+        for isin, st_val in statuses_map.items():
+            fonds_out[isin]["statuts"][c_label] = st_val
+
+    anomalies: list[dict[str, str]] = []
+    for f in clean_funds:
+        isin = f["isin"]
+        st_dict = fonds_out[isin].get("statuts") or {}
+        for rc in resolved_contracts:
+            c_label = rc["contrat_label"]
+            st_val = st_dict.get(c_label)
+            if st_val in ("ferme", "indisponible"):
+                anomalies.append(
+                    {
+                        "isin": isin,
+                        "nom": fonds_out[isin].get("nom") or isin,
+                        "contrat": c_label,
+                        "statut": st_val,
+                    }
+                )
+
+    return {
+        "updated_at": now_iso,
+        "source": "Quantalys Optimiz-Portfolio",
+        "contrats": contrats_out,
+        "fonds": fonds_out,
+        "summary": {
+            "nb_contrats": len(resolved_contracts),
+            "nb_fonds": len(clean_funds),
+            "anomalies": anomalies,
+        },
+    }
 
 
 def _match_requested_fund_in_rows(fund_req: dict, rows: list[dict]) -> dict | None:
@@ -2689,6 +3705,456 @@ def project_versement_complementaire_annexe(
             "taux_frais": fee_rate,
             "montant_frais": fee_amount,
             "montant_net": amount_net,
+            "titulaire": clean_titulaire,
+            "cotitulaire": str(cotitulaire or "").strip(),
+            "composition_cible": composition_cible,
+            "comparaison_url": comparaison_url,
+            "cleaned_up": cleanup_projection,
+        }
+    finally:
+        if cleanup_projection and id_port > 0:
+            _quantalys_delete_projected_portefeuille(sess, id_port)
+
+
+def project_arbitrage_annexe(
+    username: str,
+    password: str,
+    numero_contrat: str,
+    titulaire: str,
+    desinvestissements: list[dict],
+    reinvestissements: list[dict],
+    cotitulaire: str = "",
+    cleanup_projection: bool = True,
+    progress_callback=None,
+    timeout: int = 90,
+) -> dict:
+    """
+    Automatise le workflow complet d'un arbitrage (`ArbitrageLibreIV`) sur Quantalys Optimiz-Portfolio :
+    1. Authentification CAS Prodemial / Quantalys.
+    2. Remontée de l'allocation du contrat via `/Stellium/ContratImport/Import`.
+    3. Ouverture de la projection (`ArbitrageLibreIV`).
+    4. Appariement des supports désinvestis et réinvestis (+ ajout des nouveaux supports éligibles).
+    5. Enregistrement des poids/montants désinvestis, réinvestis et cibles, puis validation d'éligibilité.
+    6. Génération et téléchargement du PDF « Annexe à la fiche conseil ».
+    """
+    def _notify(step: int, total_steps: int, message: str) -> None:
+        if progress_callback:
+            progress_callback(step, total_steps, message)
+
+    clean_titulaire = str(titulaire or "").strip()
+    if not clean_titulaire:
+        raise ValueError("Le nom du titulaire est obligatoire pour l'annexe à la fiche conseil.")
+
+    active_divest = [
+        {
+            "isin": str(f.get("isin") or "").strip().upper(),
+            "nom": str(f.get("nom") or "").strip(),
+            "type": str(f.get("type") or "").strip(),
+            "pourcentage": float(f.get("pourcentage") or 0.0),
+        }
+        for f in (desinvestissements or [])
+        if float(f.get("pourcentage") or 0.0) > 0
+    ]
+    if not active_divest:
+        raise ValueError("Aucun support avec un pourcentage de désinvestissement supérieur à 0 % n'a été renseigné.")
+    for f in active_divest:
+        if f["pourcentage"] > 100.0 + 0.05:
+            raise ValueError(
+                f"Le pourcentage de désinvestissement de '{f['nom'] or f['isin']}' ne peut pas dépasser 100 %."
+            )
+
+    active_reinvest = [
+        {
+            "isin": str(f.get("isin") or "").strip().upper(),
+            "nom": str(f.get("nom") or "").strip(),
+            "type": str(f.get("type") or "").strip(),
+            "pourcentage": float(f.get("pourcentage") or 0.0),
+        }
+        for f in (reinvestissements or [])
+        if float(f.get("pourcentage") or 0.0) > 0
+    ]
+    if not active_reinvest:
+        raise ValueError("Aucun support avec un pourcentage de réinvestissement supérieur à 0 % n'a été renseigné.")
+
+    total_reinvest_pct = sum(f["pourcentage"] for f in active_reinvest)
+    if abs(total_reinvest_pct - 100.0) > 0.05:
+        raise ValueError(
+            f"La somme des pourcentages de réinvestissement doit être égale à 100 % (actuellement {total_reinvest_pct:.2f} %)."
+        )
+
+    # Normalisation exacte des poids de réinvestissement à somme 1.0
+    raw_weights = [f["pourcentage"] / total_reinvest_pct for f in active_reinvest]
+    rounded_weights = [round(w, 6) for w in raw_weights]
+    diff_w = round(1.0 - sum(rounded_weights), 6)
+    if diff_w != 0.0:
+        max_idx = max(range(len(rounded_weights)), key=lambda i: rounded_weights[i])
+        rounded_weights[max_idx] = round(rounded_weights[max_idx] + diff_w, 6)
+    for f, w in zip(active_reinvest, rounded_weights):
+        f["weight_invest"] = w
+
+    total_steps = 6
+    _notify(1, total_steps, "Authentification CAS sur Quantalys Optimiz-Portfolio...")
+    sess = authenticate_quantalys(username, password, timeout=timeout)
+
+    _notify(2, total_steps, f"Remontée du contrat {numero_contrat} depuis Proxeema...")
+    imported = _quantalys_import_contract(sess, numero_contrat, timeout=timeout)
+    id_port_origin = imported["id_port_origin"]
+    id_contrat = imported["id_contrat"]
+
+    id_port = 0
+    try:
+        _notify(3, total_steps, "Ouverture de la projection d'arbitrage sur Optimiz-Portfolio...")
+        proj = _quantalys_open_projection(
+            sess,
+            id_port_origin,
+            timeout=timeout,
+            nature_operation="ArbitrageLibreIV",
+        )
+        id_port = proj["id_port"]
+        proj_referer = proj["proj_referer"]
+        header_info = proj["header"]
+        compo_rows = proj["lignes"]
+        contrat_name = header_info["contrat_name"] or imported["nom_contrat"]
+        contract_number = header_info["contract_number"] or imported["numero_contrat_utilise"]
+        contract_valuation = header_info["contract_valuation"] or round(
+            sum(r["montant_actuel"] for r in compo_rows), 2
+        )
+
+        _notify(4, total_steps, "Appariement des supports désinvestis et réinvestis...")
+        divest_weights_by_pid: dict[int, float] = {}
+        for fund_div in active_divest:
+            matched_row = _match_requested_fund_in_rows(fund_div, compo_rows)
+            if matched_row is None:
+                raise ValueError(
+                    f"Le support à désinvestir '{fund_div['nom'] or fund_div['isin']}' est introuvable "
+                    "dans le contrat sur Optimiz-Portfolio."
+                )
+            if float(matched_row.get("montant_actuel") or 0.0) <= 0:
+                raise ValueError(
+                    f"Le support à désinvestir '{matched_row['nom']}' a un encours nul dans Optimiz-Portfolio."
+                )
+            pid = int(matched_row["id_produit"])
+            w_div = min(1.0, round(fund_div["pourcentage"] / 100.0, 6))
+            divest_weights_by_pid[pid] = max(divest_weights_by_pid.get(pid, 0.0), w_div)
+
+        to_add_products: list[dict] = []
+        pending_requests: list[dict] = []
+        reinvest_weights_by_pid: dict[int, float] = {}
+
+        for fund_req in active_reinvest:
+            matched_row = _match_requested_fund_in_rows(fund_req, compo_rows)
+            if matched_row is not None:
+                if matched_row.get("fonds_ferme"):
+                    raise ValueError(
+                        f"Le support '{matched_row['nom']}' ({matched_row['isin']}) est indiqué comme "
+                        "fermé sur ce contrat dans Optimiz-Portfolio."
+                    )
+                pid = int(matched_row["id_produit"])
+                reinvest_weights_by_pid[pid] = round(
+                    reinvest_weights_by_pid.get(pid, 0.0) + fund_req["weight_invest"],
+                    6,
+                )
+            else:
+                q_cand = _resolve_eligible_fund_for_contract(sess, fund_req, id_contrat, timeout=timeout)
+                pid = int(q_cand["ID_Produit"])
+                existing_added = any(p["ID_Produit"] == pid for p in to_add_products)
+                if not existing_added:
+                    to_add_products.append(
+                        {
+                            "ID_Produit": pid,
+                            "cTypeFinancialItem": int(q_cand.get("cTypeFinancialItem") or 1),
+                            "cClasseFinancialItem": int(q_cand.get("cClasseFinancialItem") or 0),
+                            "nModeCalcul": 0,
+                        }
+                    )
+                pending_requests.append({**fund_req, "resolved_id_produit": pid})
+
+        if to_add_products:
+            r_add = sess.post(
+                f"{QUANTALYS_BASE_URL}/Portefeuille/AddProduits",
+                json={"id": id_port, "lstProduits": to_add_products},
+                headers={
+                    "X-Requested-With": "XMLHttpRequest",
+                    "Content-Type": "application/json; charset=UTF-8",
+                    "Referer": proj_referer,
+                },
+                timeout=timeout,
+            )
+            r_add.raise_for_status()
+
+            r_comp2 = sess.post(
+                f"{QUANTALYS_BASE_URL}/Stellium/Projection/GetComposition",
+                json={
+                    "Id_Port": id_port,
+                    "Id_PortOrigin": id_port_origin,
+                    "ProjectionIdentity": {
+                        "ContractValuation": contract_valuation,
+                        "OperationAmount": 0,
+                        "TotalDinvest": 0,
+                        "TotalInvest": 0,
+                        "TotalSituationCible": 0,
+                        "NatureOperation": "ArbitrageLibreIV",
+                        "Fees": 0,
+                    },
+                },
+                headers={
+                    "X-Requested-With": "XMLHttpRequest",
+                    "Content-Type": "application/json; charset=UTF-8",
+                    "Referer": proj_referer,
+                },
+                timeout=timeout,
+            )
+            r_comp2.raise_for_status()
+            compo_rows = _parse_projection_composition_html(r_comp2.text)
+
+            for req in pending_requests:
+                pid = int(req["resolved_id_produit"])
+                row = next((r for r in compo_rows if int(r["id_produit"]) == pid), None)
+                if row is None:
+                    raise RuntimeError(
+                        f"Le support '{req['nom']}' ({req['isin']}) a été ajouté mais n'apparaît pas "
+                        "dans la composition projetée."
+                    )
+                if row.get("fonds_ferme"):
+                    raise ValueError(
+                        f"Le support '{row['nom']}' ({row['isin']}) est fermé sur ce contrat dans Optimiz-Portfolio."
+                    )
+                reinvest_weights_by_pid[pid] = round(
+                    reinvest_weights_by_pid.get(pid, 0.0) + req["weight_invest"],
+                    6,
+                )
+
+        if not compo_rows:
+            raise RuntimeError("Aucune ligne de portefeuille disponible après l'ouverture de la projection.")
+
+        overlap_pids = [
+            pid
+            for pid, w_div in divest_weights_by_pid.items()
+            if w_div > 0 and reinvest_weights_by_pid.get(pid, 0.0) > 0
+        ]
+        if overlap_pids:
+            raise ValueError(
+                "Un même support ne peut pas être simultanément désinvesti et réinvesti dans Optimiz-Portfolio."
+            )
+
+        _notify(5, total_steps, "Calcul et sauvegarde de la projection d'arbitrage sur Optimiz-Portfolio...")
+        total_actual = round(sum(float(r["montant_actuel"]) for r in compo_rows), 2)
+        if total_actual <= 0:
+            total_actual = contract_valuation
+
+        calc_rows: list[dict] = []
+        for row in compo_rows:
+            pid = int(row["id_produit"])
+            enc_av = round(float(row["montant_actuel"]), 2)
+            w_div = divest_weights_by_pid.get(pid, 0.0)
+            if w_div >= 0.9999:
+                w_div = 1.0
+                amt_div = enc_av
+            elif w_div > 0:
+                amt_div = round(enc_av * w_div, 2)
+            else:
+                amt_div = 0.0
+            calc_rows.append({**row, "montant_actuel": enc_av, "w_div": w_div, "amt_div": amt_div})
+
+        total_divest = round(sum(r["amt_div"] for r in calc_rows), 2)
+        if total_divest <= 0:
+            raise ValueError("Le montant total désinvesti est nul ; impossible de projeter l'arbitrage.")
+
+        for r in calc_rows:
+            pid = int(r["id_produit"])
+            w_inv = reinvest_weights_by_pid.get(pid, 0.0)
+            r["w_inv"] = w_inv
+            r["amt_inv"] = round(total_divest * w_inv, 2)
+
+        # Réconcilier le centime d'arrondi sur montant investi afin que sum(amt_inv) == total_divest
+        diff_inv = round(total_divest - sum(r["amt_inv"] for r in calc_rows), 2)
+        if diff_inv != 0.0:
+            invested_indices = [i for i, r in enumerate(calc_rows) if r["w_inv"] > 0]
+            if invested_indices:
+                idx_max_inv = max(invested_indices, key=lambda i: calc_rows[i]["w_inv"])
+                calc_rows[idx_max_inv]["amt_inv"] = round(calc_rows[idx_max_inv]["amt_inv"] + diff_inv, 2)
+
+        for r in calc_rows:
+            r["amt_cible"] = round(max(0.0, r["montant_actuel"] - r["amt_div"]) + r["amt_inv"], 2)
+
+        total_cible = round(sum(r["amt_cible"] for r in calc_rows), 2)
+        for r in calc_rows:
+            r["w_cible"] = round(r["amt_cible"] / total_cible, 6) if total_cible > 0 else 0.0
+
+        diff_wc = round(1.0 - sum(r["w_cible"] for r in calc_rows), 6)
+        if diff_wc != 0.0 and calc_rows:
+            idx_max_cible = max(range(len(calc_rows)), key=lambda i: calc_rows[i]["amt_cible"])
+            calc_rows[idx_max_cible]["w_cible"] = round(calc_rows[idx_max_cible]["w_cible"] + diff_wc, 6)
+
+        json_headers = {
+            "X-Requested-With": "XMLHttpRequest",
+            "Content-Type": "application/json; charset=UTF-8",
+            "Referer": proj_referer,
+        }
+
+        r_id = sess.post(
+            f"{QUANTALYS_BASE_URL}/Stellium/Projection/SaveProjectionIdentity",
+            json={
+                "PortId": id_port,
+                "ContratName": contrat_name,
+                "ContractNumber": contract_number,
+                "NatureOperation": "ArbitrageLibreIV",
+                "ContractValuation": total_actual,
+                "OperationAmount": 0,
+                "AmountNet": 0,
+                "Fees": 0,
+            },
+            headers=json_headers,
+            timeout=timeout,
+        )
+        r_id.raise_for_status()
+
+        list_produits = [
+            {
+                "cProduit": {
+                    "cProduitIdentifier": {
+                        "ID_Produit": r["id_produit"],
+                        "cTypeFinancialItem": r["type_produit"],
+                        "cClasseFinancialItem": r["classe_produit"],
+                    },
+                    "sNom": "",
+                    "sCodeISIN": "",
+                    "sCurrency": "",
+                    "nNbEtoile": 0,
+                    "nSRRI": 0,
+                    "cGroupeCat": 0,
+                },
+                "nPoids": r["w_cible"],
+                "nMontant": r["amt_cible"],
+            }
+            for r in calc_rows
+        ]
+        r_upd = sess.post(
+            f"{QUANTALYS_BASE_URL}/Portefeuille/UpdateProduitMontantAndPoids",
+            json={"idPort": id_port, "listProduits": list_produits},
+            headers=json_headers,
+            timeout=timeout,
+        )
+        r_upd.raise_for_status()
+
+        port_compos = [
+            {
+                "PortId": id_port,
+                "PortPoidsCompoElementId": r["compo_id"],
+                "WeightDivest": r["w_div"],
+                "AmountToDivest": r["amt_div"],
+                "WeightInvest": r["w_inv"],
+                "AmountToInvest": r["amt_inv"],
+            }
+            for r in calc_rows
+        ]
+        r_save = sess.post(
+            f"{QUANTALYS_BASE_URL}/Stellium/Projection/SaveProjectionComposition",
+            json={"portCompos": port_compos},
+            headers=json_headers,
+            timeout=timeout,
+        )
+        r_save.raise_for_status()
+
+        comparaison_url = (
+            f"{QUANTALYS_BASE_URL}/Stellium/ComparaisonProjection/Index"
+            f"?Id_Port={id_port}&Id_PortOrigin={id_port_origin}"
+        )
+        r_val = sess.get(
+            f"{QUANTALYS_BASE_URL}/Stellium/Allocation/isPortefeuilleValid",
+            params={"idport": id_port},
+            headers={"X-Requested-With": "XMLHttpRequest", "Referer": comparaison_url},
+            timeout=timeout,
+        )
+        r_val.raise_for_status()
+        is_valid = True
+        try:
+            is_valid = bool(r_val.json())
+        except Exception:
+            is_valid = r_val.text.strip().lower() != "false"
+        if not is_valid:
+            raise ValueError(
+                "Optimiz-Portfolio signale que l'allocation projetée contient un ou plusieurs fonds "
+                "non éligibles à ce contrat ; l'annexe à la fiche conseil ne peut pas être générée."
+            )
+
+        _notify(6, total_steps, "Génération et téléchargement du PDF « Annexe à la fiche conseil »...")
+        r_annexe = sess.post(
+            f"{QUANTALYS_BASE_URL}/Stellium/Allocation/DownloadPDFAnnexeFicheConseil",
+            json={
+                "Id_Port": id_port,
+                "Id_PortOrigin": id_port_origin,
+                "idContrat": id_contrat,
+                "NumeroContratClient": contract_number,
+                "NomContrat": contrat_name,
+                "NatureOperationProjection": "ArbitrageLibreIV",
+                "MontantBrut": 0,
+                "DroitEntree": 0,
+                "Titulaire": clean_titulaire,
+                "Cotitulaire": str(cotitulaire or "").strip(),
+                "IsProjection": True,
+            },
+            headers={**json_headers, "Referer": comparaison_url},
+            timeout=timeout,
+        )
+        r_annexe.raise_for_status()
+        s_file_path = str(r_annexe.text or "").strip().strip('"')
+        if not s_file_path or s_file_path.startswith("<"):
+            raise RuntimeError(
+                f"Échec de la génération du PDF Annexe à la fiche conseil : {r_annexe.text[:300]}"
+            )
+
+        r_pdf = sess.get(
+            f"{QUANTALYS_BASE_URL}/Common/DownloadPDF/getCreatedPdf",
+            params={"sFilePath": s_file_path},
+            headers={"Referer": comparaison_url},
+            timeout=timeout,
+        )
+        r_pdf.raise_for_status()
+        pdf_bytes = r_pdf.content
+        if not pdf_bytes.startswith(b"%PDF"):
+            raise RuntimeError(
+                "Le fichier téléchargé depuis Quantalys n'est pas un PDF valide."
+            )
+
+        cd = r_pdf.headers.get("Content-Disposition", "")
+        m_fn = re.search(r'filename="?([^";]+)"?', cd, re.I)
+        if m_fn:
+            filename = m_fn.group(1).strip()
+        else:
+            safe_num = re.sub(r"[^A-Za-z0-9_-]+", "_", contract_number)
+            safe_tit = re.sub(r"[^A-Za-z0-9_-]+", "_", clean_titulaire)
+            filename = f"Annexe_Fiche_Conseil_Arbitrage_{safe_num}_{safe_tit}.pdf"
+
+        composition_cible = [
+            {
+                "Support": r["nom"],
+                "Code ISIN": r["isin"],
+                "Catégorie": r["categorie"],
+                "SRI": r["sri"],
+                "Encours avant (€)": round(r["montant_actuel"], 2),
+                "Poids avant (%)": round((r["montant_actuel"] / total_actual * 100.0) if total_actual > 0 else 0.0, 2),
+                "Désinvest (%)": round(r["w_div"] * 100.0, 2),
+                "Désinvest (€)": round(r["amt_div"], 2),
+                "Réinvest (%)": round(r["w_inv"] * 100.0, 2),
+                "Réinvest (€)": round(r["amt_inv"], 2),
+                "Encours après (€)": round(r["amt_cible"], 2),
+                "Poids après (%)": round(r["w_cible"] * 100.0, 2),
+            }
+            for r in calc_rows
+        ]
+
+        return {
+            "pdf_bytes": pdf_bytes,
+            "filename": filename,
+            "id_port": id_port,
+            "id_port_origin": id_port_origin,
+            "id_contrat": id_contrat,
+            "contrat_name": contrat_name,
+            "contract_number": contract_number,
+            "contract_valuation": total_actual,
+            "projected_valuation": total_cible,
+            "montant_arbitre": total_divest,
             "titulaire": clean_titulaire,
             "cotitulaire": str(cotitulaire or "").strip(),
             "composition_cible": composition_cible,
@@ -3567,6 +5033,708 @@ def prepare_and_save_suravenir_versement_draft(
         "supports": summary_supports,
         "control_response": ctrl_data,
         "save_response": save_response_compact,
+        "oriadys_url": ORIADYS_GROUP_CONTRATS_URL,
+    }
+
+
+# =============================================================================
+# Suravenir Oriadys — Préparation et mise en attente d'un versement programmé
+# =============================================================================
+
+_VP_PERIODICITIES = ("MENSUELLE", "TRIMESTRIELLE", "SEMESTRIELLE", "ANNUELLE")
+
+
+def _oriadys_normalize_vp_date_iso(raw_date: str) -> str:
+    txt = str(raw_date or "").strip()
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", txt):
+        return f"{txt}T00:00:00.000Z"
+    if re.fullmatch(r"\d{2}/\d{2}/\d{4}", txt):
+        dt_obj = datetime.strptime(txt, "%d/%m/%Y")
+        return dt_obj.strftime("%Y-%m-%dT00:00:00.000Z")
+    if txt:
+        return txt
+    raise ValueError("La date d'effet du prochain prélèvement est requise.")
+
+
+def _oriadys_fetch_vp_settings(
+    ctx: dict,
+    contract_meta: dict,
+    timeout: int = 30,
+) -> tuple[dict, dict]:
+    """
+    Appelle `settings-scheduled-payment` et retourne `(settings_json, mode_p)`
+    pour la signature électronique à distance par prélèvement (`ELECTRONIQUE_A_DISTANCE`, `P`).
+    """
+    portal_url = ctx["portal_url"]
+    headers = _oriadys_payment_headers(ctx)
+    base_ids = {
+        "identifiantPersonneExterne": contract_meta["external_person_id"],
+        "referenceContrat": contract_meta["contract_reference"],
+        "codePartenaire": str(ctx["partner_code"]),
+        "applicationId": str(ctx.get("application_id") or "PV"),
+    }
+
+    r_set = ctx["session"].post(
+        f"{portal_url}/o/arkea-rest-endpoint-payment-life/v1.0/settings-scheduled-payment",
+        headers=headers,
+        json=base_ids,
+        timeout=timeout,
+    )
+    _raise_oriadys_http_error(r_set, "settings-scheduled-payment")
+    settings_json = r_set.json() or {}
+    pvp = settings_json.get("parametrageVP") or {}
+    if not pvp:
+        msgs = [
+            m.get("libelleMessage")
+            for m in (settings_json.get("listeMessage") or [])
+            if m.get("libelleMessage")
+        ]
+        detail = " ; ".join(msgs) if msgs else "aucun paramétrage retourné"
+        raise ValueError(f"Paramétrage de versement programmé indisponible sur Suravenir : {detail}")
+
+    err_msgs = [
+        m.get("libelleMessage")
+        for m in (settings_json.get("listeMessage") or [])
+        if str(m.get("niveauMessage") or "").upper() == "ERREUR" and m.get("libelleMessage")
+    ]
+    if err_msgs:
+        raise ValueError("Paramétrage de versement programmé bloqué par Suravenir : " + " ; ".join(err_msgs))
+
+    sig_sead = next(
+        (x for x in (pvp.get("listeTypeSignature") or []) if x.get("typeSignature") == "ELECTRONIQUE_A_DISTANCE"),
+        None,
+    )
+    if not sig_sead:
+        raise ValueError(
+            "La signature électronique à distance (SEAD) n'est pas autorisée pour les versements programmés sur ce contrat."
+        )
+    mode_p = next(
+        (m for m in (sig_sead.get("listeModeReglement") or []) if m.get("codeModeReglement") == "P"),
+        None,
+    )
+    if not mode_p:
+        raise ValueError(
+            "Le règlement par prélèvement en signature électronique à distance n'est pas disponible sur ce contrat."
+        )
+    return settings_json, mode_p
+
+
+def _oriadys_upload_vp_attachment(
+    ctx: dict,
+    contract_meta: dict,
+    montant_brut: float,
+    filename: str,
+    file_bytes: bytes,
+    piece_type: str = "DIVERS",
+    rang: int = 30,
+    exchange_id: str | None = None,
+    timeout: int = 60,
+) -> str:
+    """Envoie une pièce justificative PDF sur `upload-scheduled-payment-files` et retourne `exchangeId`."""
+    clean_name = Path(str(filename or "justificatif.pdf")).name
+    ext = clean_name.rsplit(".", 1)[-1].lower() if "." in clean_name else "pdf"
+    encoded_doc = base64.b64encode(file_bytes).decode("ascii")
+    payload = {
+        "referenceContrat": contract_meta["contract_reference"],
+        "codePartenaire": str(ctx["partner_code"]),
+        "applicationId": str(ctx.get("application_id") or "PV"),
+        "exchangeId": exchange_id,
+        "rang": int(rang),
+        "codeProduit": contract_meta["product_code"],
+        "pieceJustificative": {
+            "libelle": clean_name,
+            "identifiantPiece": piece_type,
+            "codePartenaire": str(ctx["partner_code"]),
+            "identifiantPersonneExterne": contract_meta["external_person_id"],
+            "rubrique": "JUSTIFICATIF_VE",
+            "pieceComplementaire": False,
+            "typeMime": "application/pdf" if ext == "pdf" else "application/octet-stream",
+            "extension": ext,
+            "document": encoded_doc,
+            "nombreMinDocuments": 1,
+            "nombreMaxDocuments": 1,
+        },
+        "codeModeReglement": "P",
+        "montantBrut": round(float(montant_brut), 2),
+    }
+
+    resp = ctx["session"].post(
+        f"{ctx['portal_url']}/o/arkea-rest-endpoint-payment-life/v1.0/upload-scheduled-payment-files",
+        headers=_oriadys_payment_headers(ctx),
+        json=payload,
+        timeout=timeout,
+    )
+    _raise_oriadys_http_error(resp, "upload-scheduled-payment-files", request_payload=payload)
+    data = resp.json() or {}
+    err_msgs = [
+        m.get("libelleMessage")
+        for m in (data.get("listeMessage") or [])
+        if str(m.get("niveauMessage") or "").upper() == "ERREUR" and m.get("libelleMessage")
+    ]
+    if err_msgs:
+        raise ValueError("Erreur lors de l'envoi de la pièce jointe VP : " + " | ".join(err_msgs))
+
+    new_exchange_id = str(data.get("exchangeId") or exchange_id or "").strip()
+    if not new_exchange_id:
+        raise RuntimeError(f"Oriadys n'a pas retourné d'identifiant d'échange après l'upload de '{clean_name}'.")
+    return new_exchange_id
+
+
+def fetch_suravenir_vp_context(
+    username: str,
+    password: str,
+    contract_reference: str,
+    timeout: int = 30,
+) -> dict:
+    """
+    Charge en lecture seule les paramètres de versement programmé Suravenir
+    (VP en cours, périodicités et montants minimum, IBAN, frais, régime PER).
+    """
+    ctx = authenticate_oriadys_payment(username, password, timeout=timeout)
+    contract_meta = _oriadys_fetch_contract_meta(ctx, contract_reference, timeout=timeout)
+    settings_json, mode_p = _oriadys_fetch_vp_settings(ctx, contract_meta, timeout=timeout)
+    pvp = settings_json.get("parametrageVP") or {}
+    taux_info = (pvp.get("listeTauxFrais") or [{}])[0] or {}
+    vp_en_cours = settings_json.get("versementProgrammeEnCours")
+    has_active_vp = bool(
+        isinstance(vp_en_cours, dict)
+        and str(vp_en_cours.get("periodiciteVersement") or "").strip().upper() not in ("", "SUSPENDUE")
+    )
+
+    return {
+        "contract_reference": contract_meta["contract_reference"],
+        "external_person_id": contract_meta["external_person_id"],
+        "product_code": contract_meta["product_code"],
+        "product_label": contract_meta["product_label"],
+        "cadre_fiscal": str(pvp.get("cadreFiscal") or "").strip(),
+        "deductible_per": _oriadys_is_per_deductible_allowed(pvp),
+        "taux_frais_min": float(taux_info.get("tauxMinimum") or 0.0),
+        "taux_frais_max": float(taux_info.get("tauxMaximum") or 5.0),
+        "taux_frais_standard": float(taux_info.get("tauxStandard") or 0.0),
+        "liste_periodicites": pvp.get("listePeriodiciteParametrage") or [],
+        "liste_iban": mode_p.get("listeIban") or [],
+        "liste_regime_fiscal_per": pvp.get("listeRegimeFiscalPER") or [],
+        "has_active_vp": has_active_vp,
+        "versement_programme_en_cours": vp_en_cours,
+        "date_effet_dernier_vp": settings_json.get("dateEffetDernierVP"),
+    }
+
+
+def prepare_and_save_suravenir_vp_draft(
+    username: str,
+    password: str,
+    contract_reference: str,
+    periodicite_versement: str,
+    date_effet_prochain_versement: str,
+    montant_brut: float,
+    taux_frais: float = 0.0,
+    repartition_fonds: list[dict] | None = None,
+    iban_id: str | None = None,
+    ajustement_vp: bool = False,
+    per_deductible: bool | None = None,
+    per_code_regime_fiscal: str | None = None,
+    attachments: list[dict] | None = None,
+    dry_run: bool = False,
+    progress_callback=None,
+    timeout: int = 45,
+) -> dict:
+    """
+    Prépare et contrôle un versement programmé (mise en place ou modification) sur
+    l'extranet Suravenir (Oriadys), puis le sauvegarde EN ATTENTE (`typeEnregistrement="MISE_EN_ATTENTE"`)
+    sans jamais l'envoyer ni déclencher d'e-mail ou SMS au client.
+    """
+    total_steps = 6
+
+    def _notify(step: int, message: str) -> None:
+        if progress_callback is not None:
+            progress_callback(step, total_steps, message)
+
+    chosen_periodicity = str(periodicite_versement or "").strip().upper()
+    if chosen_periodicity not in _VP_PERIODICITIES:
+        raise ValueError(
+            f"Périodicité invalide '{periodicite_versement}'. Valeurs attendues : {', '.join(_VP_PERIODICITIES)}."
+        )
+
+    date_effet_iso = _oriadys_normalize_vp_date_iso(date_effet_prochain_versement)
+
+    gross = round(float(montant_brut or 0.0), 2)
+    if gross <= 0:
+        raise ValueError("Le montant brut du versement programmé doit être strictement positif.")
+
+    fee_rate = round(float(taux_frais or 0.0), 4)
+    if fee_rate < 0:
+        raise ValueError("Le taux de frais ne peut pas être négatif.")
+
+    active_alloc = [
+        {
+            "isin": str(f.get("isin") or f.get("Code ISIN") or "").strip().upper(),
+            "nom": str(f.get("nom") or f.get("Support") or "").strip(),
+            "type": str(f.get("type") or f.get("Type") or "").strip(),
+            "pourcentage": round(float(f.get("pourcentage") or f.get("Versement (%)") or 0.0), 2),
+        }
+        for f in (repartition_fonds or [])
+        if float(f.get("pourcentage") or f.get("Versement (%)") or 0.0) > 0
+    ]
+    if not active_alloc:
+        raise ValueError("Sélectionnez au moins un support avec un pourcentage > 0 %.")
+
+    total_pct = round(sum(f["pourcentage"] for f in active_alloc), 2)
+    if abs(total_pct - 100.0) > 0.05:
+        raise ValueError(
+            f"La somme des pourcentages de répartition doit être égale à 100 % (actuellement {total_pct:.2f} %)."
+        )
+
+    _notify(1, "Authentification sur l'extranet Oriadys Suravenir...")
+    ctx = authenticate_oriadys_payment(username, password, timeout=min(timeout, 30))
+
+    _notify(2, f"Lecture des caractéristiques du contrat '{contract_reference}'...")
+    contract_meta = _oriadys_fetch_contract_meta(ctx, contract_reference, timeout=min(timeout, 30))
+
+    _notify(3, "Chargement des règles de versement programmé et des IBAN...")
+    settings_json, mode_p = _oriadys_fetch_vp_settings(ctx, contract_meta, timeout=min(timeout, 30))
+    pvp = settings_json.get("parametrageVP") or {}
+    cadre_fiscal = str(pvp.get("cadreFiscal") or "").strip().upper()
+    vp_en_cours = settings_json.get("versementProgrammeEnCours")
+    has_active_vp = bool(
+        isinstance(vp_en_cours, dict)
+        and str(vp_en_cours.get("periodiciteVersement") or "").strip().upper() not in ("", "SUSPENDUE")
+    )
+
+    periodicities = pvp.get("listePeriodiciteParametrage") or []
+    if periodicities:
+        per_obj = next(
+            (p for p in periodicities if str(p.get("periodicite") or "").strip().upper() == chosen_periodicity),
+            None,
+        )
+        if not per_obj:
+            allowed_labels = [str(p.get("periodicite") or "") for p in periodicities if p.get("periodicite")]
+            raise ValueError(
+                f"La périodicité '{chosen_periodicity}' n'est pas autorisée sur ce contrat "
+                f"(autorisées : {', '.join(allowed_labels)})."
+            )
+        min_gross = float(per_obj.get("montantMinimum") or 0.0)
+        if min_gross > 0 and gross < min_gross:
+            raise ValueError(
+                f"Le montant brut ({gross:.2f} €) est inférieur au minimum Suravenir ({min_gross:.2f} €) "
+                f"pour la périodicité {chosen_periodicity}."
+            )
+
+    taux_info = (pvp.get("listeTauxFrais") or [{}])[0] or {}
+    min_fee = float(taux_info.get("tauxMinimum") or 0.0)
+    max_fee = float(taux_info.get("tauxMaximum") or 5.0)
+    if fee_rate < min_fee or fee_rate > max_fee:
+        raise ValueError(
+            f"Le taux de frais ({fee_rate:.2f} %) doit être compris entre {min_fee:.2f} % et {max_fee:.2f} %."
+        )
+
+    ibans = mode_p.get("listeIban") or []
+    if not ibans:
+        raise ValueError("Aucun IBAN de prélèvement n'est enregistré sur ce contrat Suravenir.")
+    chosen_iban = None
+    if iban_id:
+        chosen_iban = next((ib for ib in ibans if str(ib.get("idIban")) == str(iban_id)), None)
+    if chosen_iban is None:
+        chosen_iban = ibans[0]
+
+    _notify(4, "Récupération des supports éligibles au versement programmé sur Suravenir...")
+    headers = _oriadys_payment_headers(ctx)
+    r_sup = ctx["session"].post(
+        f"{ctx['portal_url']}/o/arkea-rest-endpoint-payment-life/v1.0/list-supports-scheduled-payment",
+        headers=headers,
+        json={
+            "identifiantPersonneExterne": contract_meta["external_person_id"],
+            "referenceContrat": contract_meta["contract_reference"],
+            "codePartenaire": str(ctx["partner_code"]),
+            "applicationId": str(ctx.get("application_id") or "PV"),
+            "compartiment": None,
+        },
+        timeout=timeout,
+    )
+    _raise_oriadys_http_error(r_sup, "list-supports-scheduled-payment")
+    oriadys_supports = (r_sup.json() or {}).get("listeSupport") or []
+    if not oriadys_supports:
+        raise RuntimeError("Oriadys Suravenir n'a retourné aucun support éligible pour ce versement programmé.")
+
+    matched_by_isin: dict[str, dict] = {}
+    summary_supports: list[dict] = []
+    for fund_req in active_alloc:
+        sup = _match_fund_in_oriadys_supports(fund_req, oriadys_supports)
+        if sup is None:
+            raise ValueError(
+                f"Le support '{fund_req['nom']} ({fund_req['isin']})' est introuvable ou non éligible "
+                "aux versements programmés sur l'extranet Suravenir pour ce contrat."
+            )
+        sup_isin = str(sup.get("codeISIN") or "").strip().upper()
+        if sup_isin in matched_by_isin:
+            new_pct = round(matched_by_isin[sup_isin]["pourcentageRepartition"] + fund_req["pourcentage"], 2)
+            matched_by_isin[sup_isin]["pourcentageRepartition"] = _oriadys_json_number(new_pct)
+        else:
+            sup_copy = json.loads(json.dumps(sup))
+            sup_copy["pourcentageRepartition"] = _oriadys_json_number(fund_req["pourcentage"])
+            matched_by_isin[sup_isin] = sup_copy
+
+        summary_supports.append(
+            {
+                "Support": str(sup.get("libelleSupport") or fund_req["nom"]).strip(),
+                "Code ISIN Suravenir": sup_isin,
+                "Catégorie": str((sup.get("categorieSupport") or {}).get("libelleCategorie") or "").strip(),
+                "Versement (%)": fund_req["pourcentage"],
+            }
+        )
+
+    selected_supports = list(matched_by_isin.values())
+
+    per_allowed = _oriadys_is_per_deductible_allowed(pvp)
+    effective_per_deductible = per_allowed if per_deductible is None else (bool(per_deductible) and per_allowed)
+
+    carac_per: dict = {
+        "deductibiliteVersement": False,
+        "absencePrecisionClient": False,
+    }
+    if effective_per_deductible:
+        regimes = pvp.get("listeRegimeFiscalPER") or []
+        reg_obj = None
+        if per_code_regime_fiscal:
+            reg_obj = next(
+                (r for r in regimes if str(r.get("codeRegimeFiscal")) == str(per_code_regime_fiscal)),
+                None,
+            )
+        if reg_obj is None:
+            reg_obj = next(
+                (r for r in regimes if str(r.get("codeRegimeFiscal")) == "1"),
+                regimes[0] if regimes else None,
+            )
+        carac_per = {
+            "deductibiliteVersement": True,
+            "absencePrecisionClient": False,
+        }
+        if reg_obj:
+            carac_per["codeRegimeFiscal"] = reg_obj["codeRegimeFiscal"]
+            carac_per["libelleRegimeFiscal"] = reg_obj.get("libelleRegimeFiscal", "")
+
+    investor_profile_code = _oriadys_resolve_investor_profile_code(
+        ctx=ctx,
+        contract_meta=contract_meta,
+        settings_json=settings_json,
+        timeout=min(timeout, 20),
+    )
+
+    # IMPORTANT : ne pas inclure `montantNet` (cf. cloneAndCleanVPAmount dans le portlet Oriadys)
+    versement_programme_obj = {
+        "periodiciteVersement": chosen_periodicity,
+        "dateEffetProchainVersement": date_effet_iso,
+        "ajustementVP": bool(ajustement_vp),
+        "typeSignature": "ELECTRONIQUE_A_DISTANCE",
+        "codeModeReglement": "P",
+        "iban": chosen_iban,
+        "montantBrut": _oriadys_json_number(gross),
+        "tauxFrais": {"tauxFrais": fee_rate, "typeTauxFrais": "STANDARD"},
+        "dequalificationVolontaireDSK": False,
+        "conseilInvestissement": {
+            "codeProfilInvestisseur": investor_profile_code,
+            "refusConseilDistributeur": False,
+        },
+        "caracteristiquesPER": carac_per,
+        "listeSupport": selected_supports,
+    }
+
+    _notify(5, "Contrôle métier des règles Suravenir (`control-entry-vp`)...")
+    control_types = [
+        "DATES",
+        "MONTANTS",
+        "PERIODICITE",
+        "PROPO",
+        "IBAN",
+        "CHOIX_SUPPORTS",
+        "REPARTITION_SUPPORTS",
+    ]
+    if cadre_fiscal == "PERIN":
+        control_types.append("CARACTERISTIQUES_PER")
+
+    ctrl_payload = {
+        "identifiantPersonneExterne": contract_meta["external_person_id"],
+        "referenceContrat": contract_meta["contract_reference"],
+        "codePartenaire": str(ctx["partner_code"]),
+        "applicationId": str(ctx.get("application_id") or "PV"),
+        "listeTypeControle": control_types,
+        "versementProgramme": versement_programme_obj,
+    }
+    r_ctrl = ctx["session"].post(
+        f"{ctx['portal_url']}/o/arkea-rest-endpoint-payment-life/v1.0/control-entry-vp",
+        headers=headers,
+        json=ctrl_payload,
+        timeout=timeout,
+    )
+    _raise_oriadys_http_error(r_ctrl, "control-entry-vp", request_payload=ctrl_payload)
+    ctrl_data = r_ctrl.json() or {}
+    ctrl_errors = [
+        e
+        for e in (ctrl_data.get("listeErreurControle") or [])
+        if str(e.get("codeMessage") or "").strip() != "4F9136"
+    ]
+    if ctrl_errors:
+        err_labels = [
+            str(e.get("libelle") or e.get("code") or e)
+            for e in ctrl_errors
+        ]
+        raise ValueError("Erreur(s) de contrôle Suravenir : " + " | ".join(err_labels))
+
+    iban_masked = (
+        f"{chosen_iban.get('codePays', 'FR')}{chosen_iban.get('codeControle', '')} "
+        f"{chosen_iban.get('numeroBban', '')}"
+    ).strip()
+    montant_net_estime = round(gross * (1.0 - fee_rate / 100.0), 2)
+
+    clients_contrats_url = ORIADYS_CLIENTS_CONTRATS_URL or f"{ctx['portal_url']}/clients-contrats"
+    orig_op = "MODIFICATION" if has_active_vp else "CREATION"
+    redirect_target = (
+        f"{clients_contrats_url}"
+        f"?rp_portletId=com_arkea_suravenir_portal_common_payment_PaymentPortlet"
+        f"&rp_typeEvent=RETOUR_SIGNATURE_VERSEMENT_PROGRAMME"
+        f"&rp_originalTypeEvent=MEP_VERSEMENT_PROGRAMME"
+        f"&rp_operationNumber="
+        f"&rp_originalEventOperation={orig_op}"
+        f"&rp_from=com_arkea_suravenir_portal_common_person_management_PersonManagementPortlet"
+        f"&rp_previousFrom=undefined"
+        f"&rp_personId={urllib.parse.quote(contract_meta['external_person_id'], safe='')}"
+        f"&rp_partnerCode={urllib.parse.quote(str(ctx['partner_code']), safe='')}"
+        f"&rp_contractReference={urllib.parse.quote(contract_meta['contract_reference'], safe='')}"
+        f"&rp_productCode={urllib.parse.quote(contract_meta['product_code'], safe='')}"
+    )
+    callback_base = ctx.get("callback_url") or f"{ctx['portal_url']}/web/partenaire/callback"
+    url_retour = f"{callback_base}?redirect={urllib.parse.quote(redirect_target, safe='')}"
+
+    # SÉCURITÉ : toujours MISE_EN_ATTENTE (ne déclenche ni e-mail ni SMS client)
+    save_payload = {
+        "identifiantPersonneExterne": contract_meta["external_person_id"],
+        "referenceContrat": contract_meta["contract_reference"],
+        "codePartenaire": str(ctx["partner_code"]),
+        "applicationId": str(ctx.get("application_id") or "PV"),
+        "exchangeId": None,
+        "versementProgramme": versement_programme_obj,
+        "referenceMouvementExterne": None,
+        "identifiantEneUpload": None,
+        "urlRetourSignatureElectronique": url_retour,
+        "typeEnregistrement": "MISE_EN_ATTENTE",
+    }
+
+    if dry_run:
+        return {
+            "saved": False,
+            "dry_run": True,
+            "registration_type": "MISE_EN_ATTENTE",
+            "operation_mode": orig_op,
+            "contract_reference": contract_meta["contract_reference"],
+            "external_person_id": contract_meta["external_person_id"],
+            "product_code": contract_meta["product_code"],
+            "product_label": contract_meta["product_label"],
+            "cadre_fiscal": cadre_fiscal,
+            "investor_profile_code": investor_profile_code,
+            "per_deductible": effective_per_deductible,
+            "periodicite": chosen_periodicity,
+            "date_effet_prochain_versement": date_effet_iso,
+            "ajustement_vp": bool(ajustement_vp),
+            "montant_brut": gross,
+            "taux_frais": fee_rate,
+            "montant_net_estime": montant_net_estime,
+            "iban_masked": iban_masked,
+            "supports": summary_supports,
+            "control_response": ctrl_data,
+            "save_payload_preview": save_payload,
+            "save_response": None,
+            "oriadys_url": ORIADYS_GROUP_CONTRATS_URL,
+        }
+
+    exchange_id: str | None = None
+    if attachments:
+        _notify(6, "Envoi des pièces jointes puis mise en attente sur Suravenir...")
+        next_rank_by_type = {"RIB": 10, "ORIGINE_FONDS": 20, "DIVERS": 30}
+        for att in attachments:
+            att_bytes = att.get("content") or b""
+            if not att_bytes:
+                continue
+            p_type = str(att.get("piece_type") or "DIVERS").strip().upper()
+            if p_type not in next_rank_by_type:
+                p_type = "DIVERS"
+            rang = next_rank_by_type[p_type]
+            next_rank_by_type[p_type] = rang + 1
+            exchange_id = _oriadys_upload_vp_attachment(
+                ctx=ctx,
+                contract_meta=contract_meta,
+                montant_brut=gross,
+                filename=str(att.get("filename") or "piece_jointe.pdf"),
+                file_bytes=att_bytes,
+                piece_type=p_type,
+                rang=rang,
+                exchange_id=exchange_id,
+                timeout=timeout,
+            )
+    else:
+        _notify(6, "Sauvegarde en attente (`MISE_EN_ATTENTE`, non envoyée) sur Suravenir...")
+
+    save_payload["exchangeId"] = exchange_id
+    save_payload["identifiantEneUpload"] = exchange_id
+
+    r_save = ctx["session"].post(
+        f"{ctx['portal_url']}/o/arkea-rest-endpoint-payment-life/v1.0/save-scheduled-payment",
+        headers=headers,
+        json=save_payload,
+        timeout=timeout,
+    )
+    _raise_oriadys_http_error(r_save, "save-scheduled-payment", request_payload=save_payload)
+    save_data = r_save.json() or {}
+    save_errors = [
+        m.get("libelleMessage")
+        for m in (save_data.get("listeMessage") or [])
+        if str(m.get("niveauMessage") or "").upper() == "ERREUR" and m.get("libelleMessage")
+    ]
+    if save_errors:
+        raise ValueError("Erreur(s) lors de la mise en attente VP Suravenir : " + " | ".join(save_errors))
+
+    donnees_edition = save_data.get("donneesEdition") or {}
+    versement_edition = donnees_edition.get("versementEdition") or {}
+    cle_cro_mouvement = str(donnees_edition.get("cleCroMouvement") or "").strip()
+    rum = str(versement_edition.get("identifiantReferenceUniqueMandat") or "").strip()
+
+    edition_pdf_bytes: bytes | None = None
+    raw_pdf_b64 = save_data.get("editionPdf")
+    if isinstance(raw_pdf_b64, str) and raw_pdf_b64.strip():
+        try:
+            edition_pdf_bytes = base64.b64decode(raw_pdf_b64.strip())
+        except Exception:
+            edition_pdf_bytes = None
+
+    safe_ref = re.sub(r"[^A-Za-z0-9_-]+", "_", contract_meta["contract_reference"]).strip("_")
+    edition_pdf_filename = f"Recapitulatif_VP_Suravenir_{safe_ref}.pdf"
+    save_response_compact = {k: v for k, v in save_data.items() if k != "editionPdf"}
+
+    return {
+        "saved": True,
+        "dry_run": False,
+        "registration_type": "MISE_EN_ATTENTE",
+        "operation_mode": orig_op,
+        "contract_reference": contract_meta["contract_reference"],
+        "external_person_id": contract_meta["external_person_id"],
+        "product_code": contract_meta["product_code"],
+        "product_label": contract_meta["product_label"],
+        "cadre_fiscal": cadre_fiscal,
+        "investor_profile_code": investor_profile_code,
+        "per_deductible": effective_per_deductible,
+        "periodicite": chosen_periodicity,
+        "date_effet_prochain_versement": date_effet_iso,
+        "ajustement_vp": bool(ajustement_vp),
+        "montant_brut": gross,
+        "taux_frais": fee_rate,
+        "montant_net_estime": montant_net_estime,
+        "iban_masked": iban_masked,
+        "exchange_id": exchange_id,
+        "cle_cro_mouvement": cle_cro_mouvement,
+        "rum": rum,
+        "edition_pdf_bytes": edition_pdf_bytes,
+        "edition_pdf_filename": edition_pdf_filename,
+        "supports": summary_supports,
+        "control_response": ctrl_data,
+        "save_response": save_response_compact,
+        "oriadys_url": ORIADYS_GROUP_CONTRATS_URL,
+    }
+
+
+def suspend_suravenir_vp_draft(
+    username: str,
+    password: str,
+    contract_reference: str,
+    dry_run: bool = False,
+    timeout: int = 30,
+) -> dict:
+    """
+    Prépare et met EN ATTENTE (`MISE_EN_ATTENTE`) la suspension des versements programmés
+    d'un contrat sur Oriadys Suravenir, sans jamais déclencher d'envoi client.
+    """
+    ctx = authenticate_oriadys_payment(username, password, timeout=timeout)
+    contract_meta = _oriadys_fetch_contract_meta(ctx, contract_reference, timeout=timeout)
+    settings_json, _mode_p = _oriadys_fetch_vp_settings(ctx, contract_meta, timeout=timeout)
+    vp_en_cours = settings_json.get("versementProgrammeEnCours")
+    has_active_vp = bool(
+        isinstance(vp_en_cours, dict)
+        and str(vp_en_cours.get("periodiciteVersement") or "").strip().upper() not in ("", "SUSPENDUE")
+    )
+    if not has_active_vp:
+        raise ValueError("Aucun versement programmé actif n'est en cours sur ce contrat Suravenir.")
+
+    clients_contrats_url = ORIADYS_CLIENTS_CONTRATS_URL or f"{ctx['portal_url']}/clients-contrats"
+    redirect_target = (
+        f"{clients_contrats_url}"
+        f"?rp_portletId=com_arkea_suravenir_portal_common_payment_PaymentPortlet"
+        f"&rp_typeEvent=RETOUR_SIGNATURE_VERSEMENT_PROGRAMME"
+        f"&rp_originalTypeEvent=MEP_VERSEMENT_PROGRAMME"
+        f"&rp_operationNumber="
+        f"&rp_originalEventOperation=SUSPENSION"
+        f"&rp_from=com_arkea_suravenir_portal_common_person_management_PersonManagementPortlet"
+        f"&rp_previousFrom=undefined"
+        f"&rp_personId={urllib.parse.quote(contract_meta['external_person_id'], safe='')}"
+        f"&rp_partnerCode={urllib.parse.quote(str(ctx['partner_code']), safe='')}"
+        f"&rp_contractReference={urllib.parse.quote(contract_meta['contract_reference'], safe='')}"
+        f"&rp_productCode={urllib.parse.quote(contract_meta['product_code'], safe='')}"
+    )
+    callback_base = ctx.get("callback_url") or f"{ctx['portal_url']}/web/partenaire/callback"
+    url_retour = f"{callback_base}?redirect={urllib.parse.quote(redirect_target, safe='')}"
+
+    # SÉCURITÉ : toujours MISE_EN_ATTENTE
+    suspend_payload = {
+        "identifiantPersonneExterne": contract_meta["external_person_id"],
+        "referenceContrat": contract_meta["contract_reference"],
+        "codePartenaire": str(ctx["partner_code"]),
+        "applicationId": str(ctx.get("application_id") or "PV"),
+        "typeSignature": "ELECTRONIQUE_A_DISTANCE",
+        "urlRetourSignatureElectronique": url_retour,
+        "typeEnregistrement": "MISE_EN_ATTENTE",
+    }
+    if dry_run:
+        return {
+            "saved": False,
+            "dry_run": True,
+            "registration_type": "MISE_EN_ATTENTE",
+            "contract_reference": contract_meta["contract_reference"],
+            "suspend_payload_preview": suspend_payload,
+            "oriadys_url": ORIADYS_GROUP_CONTRATS_URL,
+        }
+
+    resp = ctx["session"].post(
+        f"{ctx['portal_url']}/o/arkea-rest-endpoint-payment-life/v1.0/suspend-scheduled-payment",
+        headers=_oriadys_payment_headers(ctx),
+        json=suspend_payload,
+        timeout=timeout,
+    )
+    _raise_oriadys_http_error(resp, "suspend-scheduled-payment", request_payload=suspend_payload)
+    data = resp.json() or {}
+    err_msgs = [
+        m.get("libelleMessage")
+        for m in (data.get("listeMessage") or [])
+        if str(m.get("niveauMessage") or "").upper() == "ERREUR" and m.get("libelleMessage")
+    ]
+    if err_msgs:
+        raise ValueError("Erreur(s) lors de la suspension VP Suravenir : " + " | ".join(err_msgs))
+
+    donnees_edition = data.get("donneesEdition") or {}
+    cle_cro_mouvement = str(donnees_edition.get("cleCroMouvement") or "").strip()
+    edition_pdf_bytes: bytes | None = None
+    raw_pdf_b64 = data.get("editionPdf")
+    if isinstance(raw_pdf_b64, str) and raw_pdf_b64.strip():
+        try:
+            edition_pdf_bytes = base64.b64decode(raw_pdf_b64.strip())
+        except Exception:
+            edition_pdf_bytes = None
+
+    safe_ref = re.sub(r"[^A-Za-z0-9_-]+", "_", contract_meta["contract_reference"]).strip("_")
+    return {
+        "saved": True,
+        "dry_run": False,
+        "registration_type": "MISE_EN_ATTENTE",
+        "contract_reference": contract_meta["contract_reference"],
+        "cle_cro_mouvement": cle_cro_mouvement,
+        "edition_pdf_bytes": edition_pdf_bytes,
+        "edition_pdf_filename": f"Recapitulatif_Suspension_VP_Suravenir_{safe_ref}.pdf",
+        "save_response": {k: v for k, v in data.items() if k != "editionPdf"},
         "oriadys_url": ORIADYS_GROUP_CONTRATS_URL,
     }
 
@@ -4712,6 +6880,1421 @@ def fetch_and_save_apicil_operations(
         "operations_path": target_path,
         "trusted_device_saved": bool(apicil_ctx.get("trusted_device_saved")),
     }
+
+
+def _extract_apicil_error_message(resp: requests.Response) -> str:
+    """Extrait un message lisible d'une réponse d'erreur APICIL Hub."""
+    raw_text = (resp.text or "").strip()
+    try:
+        payload = resp.json()
+    except ValueError:
+        payload = None
+    if isinstance(payload, dict):
+        for key in ("message", "errorMessage", "erreur", "error", "detail", "description"):
+            val = payload.get(key)
+            if isinstance(val, str) and val.strip():
+                err_code = payload.get("errorCode") or payload.get("code")
+                return f"{val.strip()} (code {err_code})" if err_code not in (None, "") else val.strip()
+        if isinstance(payload.get("errors"), list) and payload["errors"]:
+            parts = []
+            for item in payload["errors"][:5]:
+                if isinstance(item, dict):
+                    parts.append(str(item.get("message") or item.get("defaultMessage") or item))
+                else:
+                    parts.append(str(item))
+            if parts:
+                return " | ".join(parts)
+    if raw_text:
+        return raw_text[:400]
+    return f"HTTP {resp.status_code}"
+
+
+def _raise_apicil_http_error(
+    resp: requests.Response,
+    step_label: str,
+    request_payload: dict | None = None,
+) -> None:
+    """Lève une RuntimeError enrichie d'un attribut `debug_info` si la réponse APICIL échoue."""
+    if 200 <= resp.status_code < 300:
+        return
+    msg = _extract_apicil_error_message(resp)
+    exc = RuntimeError(f"Erreur APICIL [{step_label}] (HTTP {resp.status_code}) : {msg}")
+    exc.debug_info = {
+        "step": step_label,
+        "status_code": resp.status_code,
+        "url": str(getattr(resp, "url", "")),
+        "response_text": (resp.text or "")[:3000],
+        "request_payload": request_payload,
+    }
+    raise exc
+
+
+def _apicil_build_arbitrage_recap_url(
+    contrat_id: str,
+    type_signature: str = "ELECTRONIQUE",
+    code_fiscal: str = "",
+) -> str:
+    """Construit l'URL directe de l'écran récapitulatif d'arbitrage sur APICIL Front."""
+    params = {
+        "operation": "arbitrage",
+        "contratId": str(contrat_id).strip(),
+        "typeSignature": str(type_signature or "ELECTRONIQUE").strip().upper(),
+    }
+    cf = str(code_fiscal or "").strip()
+    if cf:
+        params["compartment"] = cf
+    return f"{APICIL_FRONT_ORIGIN}/#/recapitulatif-operation?{urllib.parse.urlencode(params)}"
+
+
+def _apicil_normalize_existing_drafts(payload) -> list[dict]:
+    """Normalise le retour de `GET /arbitrage/contrat/{id}/existe` en liste de brouillons."""
+    if not payload:
+        return []
+    if isinstance(payload, list):
+        return [d for d in payload if isinstance(d, dict)]
+    if isinstance(payload, dict):
+        if isinstance(payload.get("actesEncours"), list):
+            return [d for d in payload["actesEncours"] if isinstance(d, dict)]
+        if payload.get("id") or payload.get("operationId"):
+            return [payload]
+    return []
+
+
+def _apicil_find_matching_draft(drafts: list[dict], code_fiscal: str = "") -> dict | None:
+    """Retrouve un brouillon d'arbitrage APICIL correspondant au compartiment demandé."""
+    cf_norm = str(code_fiscal or "").strip().upper()
+    if not drafts:
+        return None
+    if cf_norm:
+        for d in drafts:
+            d_cf = str(d.get("codeFiscal") or d.get("compartiment") or "").strip().upper()
+            if d_cf == cf_norm:
+                return d
+        return None
+    return drafts[0]
+
+
+def _apicil_get_draft_id(draft: dict | None) -> str:
+    if not isinstance(draft, dict):
+        return ""
+    for k in ("id", "operationId", "arbitrageId"):
+        v = draft.get(k)
+        if v not in (None, ""):
+            return str(v).strip()
+    return ""
+
+
+def _apicil_select_compartment_portfolio(
+    detail: dict,
+    code_fiscal: str | None = None,
+) -> tuple[str, list[dict]]:
+    """Sélectionne le compartiment fiscal et son portefeuille (AV sans compartiment ou PERIN)."""
+    compartiments = [c for c in (detail.get("compartiments") or []) if isinstance(c, dict)]
+    if not compartiments:
+        return "", [s for s in (detail.get("portefeuille") or []) if isinstance(s, dict)]
+
+    requested = str(code_fiscal or "").strip().upper()
+    if requested:
+        for comp in compartiments:
+            if str(comp.get("code") or "").strip().upper() == requested:
+                ptf = [s for s in (comp.get("portefeuille") or []) if isinstance(s, dict)]
+                return str(comp.get("code") or "").strip(), ptf
+        valid_codes = ", ".join(str(c.get("code") or "") for c in compartiments if c.get("code"))
+        raise ValueError(
+            f"Compartiment fiscal APICIL « {requested} » introuvable sur ce contrat "
+            f"(compartiments disponibles : {valid_codes})."
+        )
+
+    # Défaut : compartiment avec le plus gros encours > 0
+    best_comp = max(
+        compartiments,
+        key=lambda c: float(c.get("montantEncours") or 0.0),
+    )
+    return (
+        str(best_comp.get("code") or "").strip(),
+        [s for s in (best_comp.get("portefeuille") or []) if isinstance(s, dict)],
+    )
+
+
+def _apicil_fetch_eligible_support_detail(
+    session: requests.Session,
+    contrat_id: str,
+    code_isin: str,
+    timeout: int = 20,
+) -> dict | None:
+    """Interroge `/interne/arbitrage/support/investissement/details/{cid}` pour un ISIN précis."""
+    r = session.get(
+        f"{APICIL_HUB_BASE}/interne/arbitrage/support/investissement/details/{contrat_id}",
+        params={"codeIsin": code_isin},
+        headers={"correlation": secrets.token_hex(8)},
+        timeout=timeout,
+    )
+    if r.status_code != 200:
+        return None
+    try:
+        groups = r.json() or []
+    except ValueError:
+        return None
+    if not isinstance(groups, list):
+        return None
+    isin_u = code_isin.strip().upper()
+    for grp in groups:
+        if not isinstance(grp, dict):
+            continue
+        for item in (grp.get("data") or []):
+            if not isinstance(item, dict):
+                continue
+            item_isin = str(item.get("isinCode") or item.get("code") or "").strip().upper()
+            if item_isin == isin_u:
+                return {
+                    "code": item_isin,
+                    "libelle": str(item.get("libelle") or item.get("nomSupport") or isin_u).strip(),
+                    "typeSupport": str(item.get("typeSupport") or "").strip(),
+                    "sri": item.get("sri"),
+                    "specifique": bool(item.get("specifique")),
+                }
+    return None
+
+
+def fetch_apicil_arbitrage_context(
+    apicil_username: str,
+    apicil_password: str,
+    contrat_id: str,
+    otp: str | None = None,
+    remember_device: bool = True,
+    timeout: int = 25,
+    device_vault_path: Path = APICIL_DEVICE_VAULT_PATH,
+) -> dict:
+    """Charge le contexte complet d'arbitrage APICIL Hub pour un contrat AV ou PERIN."""
+    cid = str(contrat_id or "").strip()
+    if not cid:
+        raise ValueError("L'identifiant de contrat APICIL (contratId) est requis.")
+
+    apicil_ctx = authenticate_apicil(
+        apicil_username,
+        apicil_password,
+        otp=otp,
+        remember_device=remember_device,
+        timeout=timeout,
+        device_vault_path=device_vault_path,
+    )
+    session = apicil_ctx["session"]
+    corr_hdr = {"correlation": secrets.token_hex(8)}
+
+    r_det = session.get(f"{APICIL_HUB_BASE}/contrat/{cid}", headers=corr_hdr, timeout=timeout)
+    _raise_apicil_http_error(r_det, f"GET /contrat/{cid}")
+    detail = _sanitize_apicil_detail(r_det.json() or {})
+
+    r_elig = session.get(
+        f"{APICIL_HUB_BASE}/arbitrage/contrat/{cid}/eligible",
+        headers={"correlation": secrets.token_hex(8)},
+        timeout=timeout,
+    )
+    _raise_apicil_http_error(r_elig, f"GET /arbitrage/contrat/{cid}/eligible")
+    eligible_payload = r_elig.json() or {}
+    if not isinstance(eligible_payload, dict):
+        eligible_payload = {}
+
+    r_ex = session.get(
+        f"{APICIL_HUB_BASE}/arbitrage/contrat/{cid}/existe",
+        headers={"correlation": secrets.token_hex(8)},
+        timeout=timeout,
+    )
+    existing_drafts: list[dict] = []
+    if r_ex.status_code == 200 and (r_ex.text or "").strip():
+        try:
+            existing_drafts = _apicil_normalize_existing_drafts(r_ex.json())
+        except ValueError:
+            existing_drafts = []
+    elif r_ex.status_code not in (200, 204, 404):
+        _raise_apicil_http_error(r_ex, f"GET /arbitrage/contrat/{cid}/existe")
+
+    r_sup = session.get(
+        f"{APICIL_HUB_BASE}/arbitrage/support/investissement/{cid}",
+        headers={"correlation": secrets.token_hex(8)},
+        timeout=timeout,
+    )
+    _raise_apicil_http_error(r_sup, f"GET /arbitrage/support/investissement/{cid}")
+    sup_payload = r_sup.json() or {}
+    eligible_input_supports = [
+        s for s in (sup_payload.get("supportDtoImpls") or []) if isinstance(s, dict)
+    ]
+
+    compartiments = [c for c in (detail.get("compartiments") or []) if isinstance(c, dict)]
+    default_cf, output_supports = _apicil_select_compartment_portfolio(detail, code_fiscal=None)
+    existing_draft = _apicil_find_matching_draft(existing_drafts, default_cf)
+
+    return {
+        "contrat_id": cid,
+        "nom_contrat": str(detail.get("nomContrat") or "").strip(),
+        "type_produit": str(detail.get("typeProduit") or "").strip(),
+        "typelibre": bool(detail.get("typelibre", True)),
+        "statut": str(detail.get("statut") or "").strip(),
+        "montant_encours": float(detail.get("montantEncours") or 0.0),
+        "taux_frais_arbitrage": float(detail.get("tauxFraisArbitrage") or 0.0),
+        "souscripteur": detail.get("souscripteur") or {},
+        "eligible": bool(eligible_payload.get("eligible")),
+        "eligible_payload": eligible_payload,
+        "existing_draft": existing_draft,
+        "existing_drafts": existing_drafts,
+        "compartiments": compartiments,
+        "default_code_fiscal": default_cf,
+        "output_supports": output_supports,
+        "eligible_input_supports": eligible_input_supports,
+        "eligible_input_count": int(sup_payload.get("totalSupports") or len(eligible_input_supports)),
+        "trusted_device_saved": bool(apicil_ctx.get("trusted_device_saved")),
+        "_session": session,
+    }
+
+
+def prepare_and_save_apicil_arbitrage_draft(
+    apicil_username: str,
+    apicil_password: str,
+    contrat_id: str,
+    supports_desinvestissement: list[dict],
+    supports_reinvestissement: list[dict],
+    code_fiscal: str | None = None,
+    taux_arbitrage: float | None = None,
+    type_signature: str = "ELECTRONIQUE",
+    dry_run: bool = False,
+    overwrite_existing: bool = True,
+    otp: str | None = None,
+    remember_device: bool = True,
+    progress_callback=None,
+    timeout: int = 25,
+    device_vault_path: Path = APICIL_DEVICE_VAULT_PATH,
+) -> dict:
+    """
+    Contrôle et enregistre un brouillon d'arbitrage (« À signer ») sur APICIL Hub.
+    N'appelle JAMAIS `/transmettre` : aucun email/SMS n'est envoyé au client.
+    """
+    def _notify(step: int, total_steps: int, message: str) -> None:
+        if progress_callback:
+            progress_callback(step, total_steps, message)
+
+    sig_norm = str(type_signature or "ELECTRONIQUE").strip().upper()
+    if sig_norm not in ("ELECTRONIQUE", "PAPIER", "PRESENTIEL"):
+        raise ValueError(
+            f"Mode de signature APICIL invalide : {type_signature!r} "
+            "(attendu : ELECTRONIQUE, PAPIER ou PRESENTIEL)."
+        )
+    if not supports_desinvestissement:
+        raise ValueError("Aucun support à désinvestir fourni.")
+    if not supports_reinvestissement:
+        raise ValueError("Aucun support à réinvestir fourni.")
+
+    cid = str(contrat_id or "").strip()
+    total_steps = 5
+    _notify(1, total_steps, f"Authentification et lecture du contrat APICIL {cid}...")
+    ctx = fetch_apicil_arbitrage_context(
+        apicil_username=apicil_username,
+        apicil_password=apicil_password,
+        contrat_id=cid,
+        otp=otp,
+        remember_device=remember_device,
+        timeout=timeout,
+        device_vault_path=device_vault_path,
+    )
+    session: requests.Session = ctx["_session"]
+
+    _notify(2, total_steps, "Vérification de l'éligibilité et du compartiment fiscal...")
+    if not ctx["eligible"]:
+        elig_msg = (
+            (ctx.get("eligible_payload") or {}).get("message")
+            or f"code {(ctx.get('eligible_payload') or {}).get('code')}"
+        )
+        raise RuntimeError(f"Le contrat APICIL {cid} n'est pas éligible à l'arbitrage ({elig_msg}).")
+
+    compartiments = ctx.get("compartiments") or []
+    effective_cf = ""
+    if compartiments:
+        requested_cf = str(code_fiscal or ctx.get("default_code_fiscal") or "").strip().upper()
+        matched_comp = next(
+            (c for c in compartiments if str(c.get("code") or "").strip().upper() == requested_cf),
+            None,
+        )
+        if not matched_comp:
+            valid_codes = ", ".join(str(c.get("code") or "") for c in compartiments if c.get("code"))
+            raise ValueError(
+                f"Compartiment fiscal APICIL « {requested_cf} » introuvable ({valid_codes})."
+            )
+        effective_cf = str(matched_comp.get("code") or "").strip()
+        portfolio = [s for s in (matched_comp.get("portefeuille") or []) if isinstance(s, dict)]
+    else:
+        portfolio = list(ctx.get("output_supports") or [])
+
+    warnings: list[str] = []
+
+    _notify(3, total_steps, "Contrôle et résolution des supports à désinvestir...")
+    by_isin_out: dict[str, dict] = {}
+    by_label_out: dict[str, dict] = {}
+    for sup in portfolio:
+        s_isin = str(sup.get("code") or "").strip().upper()
+        s_lbl = _normalize_fund_label(sup.get("libelle") or "")
+        if s_isin:
+            by_isin_out[s_isin] = sup
+        if s_lbl:
+            by_label_out[s_lbl] = sup
+
+    desinvest_api: list[dict] = []
+    desinvest_resolved: list[dict] = []
+    desinvest_isins: set[str] = set()
+    montant_total_arbitre = 0.0
+
+    for item in supports_desinvestissement:
+        raw_isin = str(item.get("isin") or item.get("code_isin") or item.get("Code ISIN") or "").strip().upper()
+        raw_nom = str(item.get("nom") or item.get("support") or item.get("Support") or raw_isin).strip()
+        raw_pct = item.get("pourcentage")
+        if raw_pct is None:
+            raw_pct = item.get("pct", item.get("poids_pct", 0.0))
+        pct = float(raw_pct or 0.0)
+        if pct <= 0.0:
+            continue
+        if pct > 100.0 + 1e-4:
+            raise ValueError(f"Pourcentage de désinvestissement invalide ({pct:.2f} %) pour {raw_nom}.")
+        pct = min(pct, 100.0)
+
+        matched = by_isin_out.get(raw_isin) if raw_isin else None
+        if matched is None and raw_nom:
+            matched = by_label_out.get(_normalize_fund_label(raw_nom))
+        if matched is None:
+            raise ValueError(
+                f"Support à désinvestir introuvable dans le portefeuille APICIL : {raw_nom} ({raw_isin})."
+            )
+
+        if matched.get("desinvestissement") is False:
+            raise ValueError(
+                f"Le support « {matched.get('libelle') or raw_nom} » ({matched.get('code')}) "
+                "n'est pas autorisé au désinvestissement sur APICIL."
+            )
+
+        valo = float(matched.get("valorisation") or 0.0)
+        if valo <= 0.0:
+            raise ValueError(
+                f"Valorisation nulle pour le support « {matched.get('libelle') or raw_nom} » ({matched.get('code')})."
+            )
+
+        s_isin = str(matched.get("code") or raw_isin).strip().upper()
+        if s_isin in desinvest_isins:
+            raise ValueError(f"Support désinvesti en doublon : {s_isin}.")
+        desinvest_isins.add(s_isin)
+
+        if pct >= 99.99:
+            pct_out = 100.0
+            amt = round(valo, 2)
+        else:
+            pct_out = round(pct, 2)
+            amt = round(valo * pct_out / 100.0, 2)
+
+        montant_total_arbitre = round(montant_total_arbitre + amt, 2)
+        desinvest_api.append(
+            {
+                "codeIsinSupport": s_isin,
+                "pourcentage": pct_out,
+                "montant": amt,
+            }
+        )
+        desinvest_resolved.append(
+            {
+                "code_isin": s_isin,
+                "libelle": str(matched.get("libelle") or raw_nom).strip(),
+                "valorisation": round(valo, 2),
+                "pourcentage": pct_out,
+                "montant": amt,
+            }
+        )
+
+    if not desinvest_api or montant_total_arbitre <= 0.0:
+        raise ValueError("Montant total désinvesti nul : vérifiez les lignes à désinvestir.")
+
+    _notify(4, total_steps, "Contrôle et résolution des supports à réinvestir...")
+    by_isin_in: dict[str, dict] = {}
+    for sup in (ctx.get("eligible_input_supports") or []):
+        s_isin = str(sup.get("code") or "").strip().upper()
+        if s_isin:
+            by_isin_in[s_isin] = sup
+
+    clean_reinv: list[dict] = []
+    for item in supports_reinvestissement:
+        raw_isin = str(item.get("isin") or item.get("code_isin") or item.get("Code ISIN") or "").strip().upper()
+        raw_nom = str(item.get("nom") or item.get("support") or item.get("Support") or raw_isin).strip()
+        raw_pct = item.get("pourcentage")
+        if raw_pct is None:
+            raw_pct = item.get("pct", item.get("poids_pct", 0.0))
+        pct = float(raw_pct or 0.0)
+        if pct <= 0.0:
+            continue
+        if not raw_isin:
+            raise ValueError(f"Code ISIN requis pour le support à réinvestir : {raw_nom}.")
+        if raw_isin in desinvest_isins:
+            raise ValueError(
+                f"Chevauchement interdit : {raw_nom} ({raw_isin}) est à la fois désinvesti et réinvesti."
+            )
+        clean_reinv.append({"isin": raw_isin, "nom": raw_nom, "pct": pct})
+
+    if not clean_reinv:
+        raise ValueError("Aucun support à réinvestir avec un pourcentage > 0 %.")
+
+    pct_sum = sum(r["pct"] for r in clean_reinv)
+    if abs(pct_sum - 100.0) > 0.05:
+        raise ValueError(
+            f"La somme des pourcentages de réinvestissement doit valoir 100 % (actuel : {pct_sum:.2f} %)."
+        )
+
+    # Renormalisation exacte au centième si écart résiduel minime
+    pcts_rounded = [round(r["pct"] / pct_sum * 100.0, 2) for r in clean_reinv]
+    pct_diff = round(100.0 - sum(pcts_rounded), 2)
+    if abs(pct_diff) > 0.0:
+        idx_max_p = max(range(len(pcts_rounded)), key=lambda i: pcts_rounded[i])
+        pcts_rounded[idx_max_p] = round(pcts_rounded[idx_max_p] + pct_diff, 2)
+
+    reinvest_api: list[dict] = []
+    reinvest_resolved: list[dict] = []
+    seen_reinv_isins: set[str] = set()
+    for entry, pct_out in zip(clean_reinv, pcts_rounded):
+        isin_u = entry["isin"]
+        if isin_u in seen_reinv_isins:
+            raise ValueError(f"Support réinvesti en doublon : {isin_u}.")
+        seen_reinv_isins.add(isin_u)
+
+        matched_in = by_isin_in.get(isin_u)
+        if matched_in is None:
+            matched_in = _apicil_fetch_eligible_support_detail(session, cid, isin_u, timeout=timeout)
+        if matched_in is None:
+            raise ValueError(
+                f"Le support « {entry['nom']} » ({isin_u}) n'est pas éligible au réinvestissement "
+                f"sur le contrat APICIL {cid}."
+            )
+        if matched_in.get("specifique"):
+            warnings.append(
+                f"Support spécifique détecté : {matched_in.get('libelle') or isin_u} ({isin_u})."
+            )
+
+        amt = round(montant_total_arbitre * pct_out / 100.0, 2)
+        reinvest_api.append(
+            {
+                "codeIsinSupport": isin_u,
+                "pourcentage": pct_out,
+                "montant": amt,
+            }
+        )
+        reinvest_resolved.append(
+            {
+                "code_isin": isin_u,
+                "libelle": str(matched_in.get("libelle") or entry["nom"]).strip(),
+                "type_support": str(matched_in.get("typeSupport") or "").strip(),
+                "pourcentage": pct_out,
+                "montant": amt,
+            }
+        )
+
+    # Réconciliation exacte du centime résiduel sur la plus grosse ligne
+    sum_reinv_amt = round(sum(r["montant"] for r in reinvest_api), 2)
+    amt_diff = round(montant_total_arbitre - sum_reinv_amt, 2)
+    if abs(amt_diff) > 0.0 and reinvest_api:
+        idx_max_a = max(range(len(reinvest_api)), key=lambda i: reinvest_api[i]["montant"])
+        reinvest_api[idx_max_a]["montant"] = round(reinvest_api[idx_max_a]["montant"] + amt_diff, 2)
+        reinvest_resolved[idx_max_a]["montant"] = reinvest_api[idx_max_a]["montant"]
+
+    save_payload: dict = {
+        "contratId": cid,
+        "typeSignature": sig_norm,
+        "repartitionDesinvestissement": desinvest_api,
+        "repartitionInvestissement": reinvest_api,
+    }
+    if effective_cf:
+        save_payload["codeFiscal"] = effective_cf
+    if taux_arbitrage is not None:
+        taux_val = float(taux_arbitrage)
+        if taux_val > 0.0:
+            save_payload["tauxArbitrage"] = round(taux_val, 4)
+
+    existing_draft = _apicil_find_matching_draft(ctx.get("existing_drafts") or [], effective_cf)
+    existing_draft_id = _apicil_get_draft_id(existing_draft)
+    recap_url = _apicil_build_arbitrage_recap_url(cid, type_signature=sig_norm, code_fiscal=effective_cf)
+
+    if dry_run:
+        return {
+            "status": "DRY_RUN_VALIDATED",
+            "mode": "dry_run",
+            "contrat_id": cid,
+            "nom_contrat": ctx.get("nom_contrat", ""),
+            "type_produit": ctx.get("type_produit", ""),
+            "code_fiscal": effective_cf,
+            "type_signature": sig_norm,
+            "montant_arbitre": montant_total_arbitre,
+            "existing_draft_id": existing_draft_id,
+            "recap_url": recap_url,
+            "warnings": warnings,
+            "desinvestissements_resolus": desinvest_resolved,
+            "reinvestissements_resolus": reinvest_resolved,
+            "save_payload_preview": save_payload,
+            "trusted_device_saved": bool(ctx.get("trusted_device_saved")),
+        }
+
+    if existing_draft_id and not overwrite_existing:
+        raise RuntimeError(
+            f"Un brouillon d'arbitrage APICIL existe déjà sur ce contrat (ID {existing_draft_id}). "
+            "Activez la mise à jour du brouillon existant ou supprimez-le avant de créer un nouvel arbitrage."
+        )
+
+    _notify(
+        5,
+        total_steps,
+        (
+            f"Mise à jour du brouillon APICIL #{existing_draft_id} (sans envoi client)..."
+            if existing_draft_id
+            else "Enregistrement du brouillon d'arbitrage sur APICIL (sans envoi client)..."
+        ),
+    )
+    req_headers = {
+        "correlation": secrets.token_hex(8),
+        "Content-Type": "application/json",
+    }
+    if existing_draft_id:
+        mode = "updated"
+        r_save = session.put(
+            f"{APICIL_HUB_BASE}/arbitrage/asigner/{existing_draft_id}",
+            json=save_payload,
+            headers=req_headers,
+            timeout=timeout,
+        )
+        _raise_apicil_http_error(r_save, f"PUT /arbitrage/asigner/{existing_draft_id}", request_payload=save_payload)
+    else:
+        mode = "created"
+        r_save = session.post(
+            f"{APICIL_HUB_BASE}/arbitrage/asigner",
+            json=save_payload,
+            headers=req_headers,
+            timeout=timeout,
+        )
+        _raise_apicil_http_error(r_save, "POST /arbitrage/asigner", request_payload=save_payload)
+
+    operation_id = existing_draft_id
+    try:
+        save_resp_data = r_save.json() if (r_save.text or "").strip() else {}
+    except ValueError:
+        save_resp_data = {}
+    if isinstance(save_resp_data, dict):
+        new_id = _apicil_get_draft_id(save_resp_data)
+        if new_id:
+            operation_id = new_id
+
+    if not operation_id:
+        r_conf = session.get(
+            f"{APICIL_HUB_BASE}/arbitrage/contrat/{cid}/existe",
+            headers={"correlation": secrets.token_hex(8)},
+            timeout=timeout,
+        )
+        if r_conf.status_code == 200 and (r_conf.text or "").strip():
+            try:
+                conf_drafts = _apicil_normalize_existing_drafts(r_conf.json())
+                conf_match = _apicil_find_matching_draft(conf_drafts, effective_cf)
+                operation_id = _apicil_get_draft_id(conf_match)
+            except ValueError:
+                pass
+
+    bulletin_pdf_bytes: bytes | None = None
+    bulletin_pdf_filename = ""
+    if operation_id:
+        # Positionne le brouillon sur l'étape récapitulatif dans le parcours conseiller (best-effort)
+        try:
+            session.post(
+                f"{APICIL_HUB_BASE}/interne/operation/{operation_id}/etape",
+                json={"etape": "recapitulatif_operation"},
+                headers={
+                    "correlation": secrets.token_hex(8),
+                    "Content-Type": "application/json",
+                },
+                timeout=timeout,
+            )
+        except Exception:
+            pass
+
+        # Téléchargement du bulletin PDF en best-effort
+        try:
+            r_bul = session.get(
+                f"{APICIL_HUB_BASE}/arbitrage/{operation_id}/bulletin",
+                headers={
+                    "correlation": secrets.token_hex(8),
+                    "Accept": "application/pdf",
+                },
+                timeout=timeout,
+            )
+            if r_bul.status_code == 200 and r_bul.content and r_bul.content.startswith(b"%PDF"):
+                bulletin_pdf_bytes = r_bul.content
+                bulletin_pdf_filename = f"Bulletin_Arbitrage_APICIL_{cid}_{operation_id}.pdf"
+        except Exception:
+            pass
+
+    return {
+        "status": "SAVED_DRAFT",
+        "mode": mode,
+        "operation_id": operation_id,
+        "contrat_id": cid,
+        "nom_contrat": ctx.get("nom_contrat", ""),
+        "type_produit": ctx.get("type_produit", ""),
+        "code_fiscal": effective_cf,
+        "type_signature": sig_norm,
+        "montant_arbitre": montant_total_arbitre,
+        "recap_url": recap_url,
+        "bulletin_pdf_bytes": bulletin_pdf_bytes,
+        "bulletin_pdf_filename": bulletin_pdf_filename,
+        "warnings": warnings,
+        "desinvestissements_resolus": desinvest_resolved,
+        "reinvestissements_resolus": reinvest_resolved,
+        "save_payload_preview": save_payload,
+        "trusted_device_saved": bool(ctx.get("trusted_device_saved")),
+    }
+
+
+def delete_apicil_arbitrage_draft(
+    apicil_username: str,
+    apicil_password: str,
+    operation_id: str | int,
+    supprimer_activite: bool = True,
+    otp: str | None = None,
+    remember_device: bool = True,
+    timeout: int = 20,
+    device_vault_path: Path = APICIL_DEVICE_VAULT_PATH,
+) -> dict:
+    """Supprime/abandonne un brouillon d'arbitrage existant sur APICIL Hub."""
+    op_id = str(operation_id or "").strip()
+    if not op_id:
+        raise ValueError("L'identifiant de l'opération APICIL (operation_id) est requis.")
+
+    apicil_ctx = authenticate_apicil(
+        apicil_username,
+        apicil_password,
+        otp=otp,
+        remember_device=remember_device,
+        timeout=timeout,
+        device_vault_path=device_vault_path,
+    )
+    session: requests.Session = apicil_ctx["session"]
+    r_del = session.delete(
+        f"{APICIL_HUB_BASE}/arbitrage/{op_id}",
+        params={"supprimerActivite": "true" if supprimer_activite else "false"},
+        headers={"correlation": secrets.token_hex(8)},
+        timeout=timeout,
+    )
+    _raise_apicil_http_error(r_del, f"DELETE /arbitrage/{op_id}")
+    return {"deleted": True, "operation_id": op_id}
+
+
+def _apicil_mask_iban(iban: str) -> str:
+    """Masque un IBAN pour affichage sécurisé (ex. `FR76 **** **** 1234`)."""
+    cleaned = re.sub(r"\s+", "", str(iban or "")).upper()
+    if not cleaned:
+        return ""
+    if len(cleaned) <= 8:
+        return "*" * len(cleaned)
+    return f"{cleaned[:4]} **** **** {cleaned[-4:]}"
+
+
+def _apicil_normalize_periodicite(val: str) -> tuple[str, str]:
+    """Convertit une périodicité en `(CODE_UPPER, label_apicil)`."""
+    raw = unicodedata.normalize("NFKD", str(val or "")).encode("ascii", "ignore").decode("ascii").strip().upper()
+    mapping = {
+        "MENSUELLE": ("MENSUELLE", "Mensuelle"),
+        "MENSUEL": ("MENSUELLE", "Mensuelle"),
+        "TRIMESTRIELLE": ("TRIMESTRIELLE", "Trimestrielle"),
+        "TRIMESTRIEL": ("TRIMESTRIELLE", "Trimestrielle"),
+        "SEMESTRIELLE": ("SEMESTRIELLE", "Semestrielle"),
+        "SEMESTRIEL": ("SEMESTRIELLE", "Semestrielle"),
+        "ANNUELLE": ("ANNUELLE", "Annuelle"),
+        "ANNUEL": ("ANNUELLE", "Annuelle"),
+    }
+    if raw not in mapping:
+        raise ValueError(
+            f"Périodicité APICIL invalide : {val!r} "
+            "(attendu : MENSUELLE, TRIMESTRIELLE, SEMESTRIELLE ou ANNUELLE)."
+        )
+    return mapping[raw]
+
+
+def _apicil_build_vp_recap_url(
+    contrat_id: str,
+    type_signature: str = "ELECTRONIQUE",
+    suspend: bool = False,
+) -> str:
+    """Construit l'URL directe du récapitulatif VP ou suppression VP sur APICIL Front."""
+    cid = str(contrat_id).strip()
+    if suspend:
+        params = {"operation": "suppression-programme", "contratId": cid}
+        return f"{APICIL_FRONT_ORIGIN}/#/operation/resiliation-option/recapitulatif?{urllib.parse.urlencode(params)}"
+    params = {
+        "operation": "versement-programme",
+        "contratId": cid,
+        "typeSignature": str(type_signature or "ELECTRONIQUE").strip().upper(),
+    }
+    return f"{APICIL_FRONT_ORIGIN}/#/recapitulatif-operation?{urllib.parse.urlencode(params)}"
+
+
+def fetch_apicil_vp_context(
+    apicil_username: str,
+    apicil_password: str,
+    contrat_id: str,
+    otp: str | None = None,
+    remember_device: bool = True,
+    timeout: int = 25,
+    device_vault_path: Path = APICIL_DEVICE_VAULT_PATH,
+) -> dict:
+    """Charge le contexte complet de versement programmé APICIL Hub pour un contrat AV ou PERIN."""
+    cid = str(contrat_id or "").strip()
+    if not cid:
+        raise ValueError("L'identifiant de contrat APICIL (contratId) est requis.")
+
+    apicil_ctx = authenticate_apicil(
+        apicil_username,
+        apicil_password,
+        otp=otp,
+        remember_device=remember_device,
+        timeout=timeout,
+        device_vault_path=device_vault_path,
+    )
+    session: requests.Session = apicil_ctx["session"]
+
+    r_det = session.get(f"{APICIL_HUB_BASE}/contrat/{cid}", headers={"correlation": secrets.token_hex(8)}, timeout=timeout)
+    _raise_apicil_http_error(r_det, f"GET /contrat/{cid}")
+    raw_detail = r_det.json() or {}
+    raw_ibans = [it for it in (raw_detail.get("listeIban") or []) if isinstance(it, dict)]
+    detail = _sanitize_apicil_detail(raw_detail)
+
+    masked_ibans = [
+        {
+            "index": idx,
+            "iban_masked": _apicil_mask_iban(it.get("iban") or ""),
+            "bic": str(it.get("bic") or "").strip(),
+            "titulaire": str(it.get("titulaire") or "").strip(),
+        }
+        for idx, it in enumerate(raw_ibans)
+    ]
+
+    r_elig = session.get(
+        f"{APICIL_HUB_BASE}/versement/contrat/{cid}/eligible",
+        params={"type": "PROGRAMME"},
+        headers={"correlation": secrets.token_hex(8)},
+        timeout=timeout,
+    )
+    _raise_apicil_http_error(r_elig, f"GET /versement/contrat/{cid}/eligible?type=PROGRAMME")
+    eligible_payload = r_elig.json() or {}
+    if not isinstance(eligible_payload, dict):
+        eligible_payload = {}
+
+    r_ex = session.get(
+        f"{APICIL_HUB_BASE}/versement/contrat/{cid}/existe",
+        params={"type": "PROGRAMME"},
+        headers={"correlation": secrets.token_hex(8)},
+        timeout=timeout,
+    )
+    existing_drafts: list[dict] = []
+    if r_ex.status_code == 200 and (r_ex.text or "").strip():
+        try:
+            existing_drafts = _apicil_normalize_existing_drafts(r_ex.json())
+        except ValueError:
+            existing_drafts = []
+    elif r_ex.status_code not in (200, 204, 404):
+        _raise_apicil_http_error(r_ex, f"GET /versement/contrat/{cid}/existe?type=PROGRAMME")
+
+    r_opt = session.get(
+        f"{APICIL_HUB_BASE}/versement/contrat/{cid}/option",
+        headers={"correlation": secrets.token_hex(8)},
+        timeout=timeout,
+    )
+    active_vp = None
+    if r_opt.status_code == 200 and (r_opt.text or "").strip():
+        try:
+            opt_data = r_opt.json()
+            if isinstance(opt_data, dict) and (opt_data.get("montant") or opt_data.get("periodicite")):
+                active_vp = opt_data
+        except ValueError:
+            active_vp = None
+    elif r_opt.status_code not in (200, 204, 404):
+        _raise_apicil_http_error(r_opt, f"GET /versement/contrat/{cid}/option")
+
+    r_mm = session.get(
+        f"{APICIL_HUB_BASE}/versement/contrat/{cid}/montantminmax",
+        params={"type": "PROGRAMME"},
+        headers={"correlation": secrets.token_hex(8)},
+        timeout=timeout,
+    )
+    _raise_apicil_http_error(r_mm, f"GET /versement/contrat/{cid}/montantminmax?type=PROGRAMME")
+    mm_payload = r_mm.json() or {}
+    vp_mins_obj = (mm_payload.get("versementMinProfilGestion") or {}) if isinstance(mm_payload, dict) else {}
+    min_by_periodicite = {
+        "MENSUELLE": float(vp_mins_obj.get("minVersementProgrammeMensuel") or 0.0),
+        "TRIMESTRIELLE": float(vp_mins_obj.get("minVersementProgrammeTrimestriel") or 0.0),
+        "SEMESTRIELLE": float(vp_mins_obj.get("minVersementProgrammeSemestriel") or 0.0),
+        "ANNUELLE": float(vp_mins_obj.get("minVersementProgrammeAnnuel") or 0.0),
+    }
+
+    r_tx = session.get(
+        f"{APICIL_HUB_BASE}/versement/contrat/{cid}/tauxminmax",
+        params={"type": "PROGRAMME"},
+        headers={"correlation": secrets.token_hex(8)},
+        timeout=timeout,
+    )
+    _raise_apicil_http_error(r_tx, f"GET /versement/contrat/{cid}/tauxminmax?type=PROGRAMME")
+    tx_payload = r_tx.json() or {}
+    if not isinstance(tx_payload, dict):
+        tx_payload = {}
+
+    r_sup = session.get(
+        f"{APICIL_HUB_BASE}/versement/support/investissement/{cid}",
+        params={"isInvestissementProgramme": "true"},
+        headers={"correlation": secrets.token_hex(8)},
+        timeout=timeout,
+    )
+    _raise_apicil_http_error(r_sup, f"GET /versement/support/investissement/{cid}")
+    sup_payload = r_sup.json() or {}
+    eligible_input_supports = [
+        s for s in (sup_payload.get("supportDtoImpls") or []) if isinstance(s, dict)
+    ]
+
+    return {
+        "contrat_id": cid,
+        "nom_contrat": str(detail.get("nomContrat") or "").strip(),
+        "type_produit": str(detail.get("typeProduit") or "").strip(),
+        "typelibre": bool(detail.get("typelibre", True)),
+        "statut": str(detail.get("statut") or "").strip(),
+        "montant_encours": float(detail.get("montantEncours") or 0.0),
+        "souscripteur": detail.get("souscripteur") or {},
+        "eligible": bool(eligible_payload.get("eligible")),
+        "eligible_payload": eligible_payload,
+        "depasse_limite_age_deductibilite": bool(
+            eligible_payload.get("estSouscripteurDepasseLimiteAgeDeductibilitePerinOuPerob")
+        ),
+        "has_active_vp": active_vp is not None,
+        "active_vp": active_vp,
+        "existing_draft": existing_drafts[0] if existing_drafts else None,
+        "existing_drafts": existing_drafts,
+        "liste_iban": masked_ibans,
+        "min_by_periodicite": min_by_periodicite,
+        "montant_minmax_raw": mm_payload if isinstance(mm_payload, dict) else {},
+        "taux_frais_min": float(tx_payload.get("min") or 0.0),
+        "taux_frais_max": float(tx_payload.get("max") or 4.5),
+        "taux_derogatoire_autorise": bool(tx_payload.get("tauxDerogatoireAutorise", True)),
+        "taux_minmax_raw": tx_payload,
+        "eligible_input_supports": eligible_input_supports,
+        "eligible_input_count": int(sup_payload.get("totalSupports") or len(eligible_input_supports)),
+        "trusted_device_saved": bool(apicil_ctx.get("trusted_device_saved")),
+        "_session": session,
+        "_raw_ibans": raw_ibans,
+    }
+
+
+def prepare_and_save_apicil_vp_draft(
+    apicil_username: str,
+    apicil_password: str,
+    contrat_id: str,
+    periodicite_versement: str,
+    montant_brut: float,
+    repartition_fonds: list[dict],
+    quantieme: int | None = None,
+    taux_frais: float = 0.0,
+    origine_fonds_key: str = "ofRevenusPro",
+    origine_fonds_commentaire: str | None = None,
+    iban_index: int = 0,
+    per_deductible: bool | None = None,
+    per_type_deductibilite: str = "1",
+    type_signature: str = "ELECTRONIQUE",
+    dry_run: bool = False,
+    overwrite_existing: bool = True,
+    otp: str | None = None,
+    remember_device: bool = True,
+    progress_callback=None,
+    timeout: int = 25,
+    device_vault_path: Path = APICIL_DEVICE_VAULT_PATH,
+) -> dict:
+    """
+    Contrôle et enregistre un brouillon de versement programmé sur APICIL Hub.
+    N'appelle JAMAIS `/transmettre` : aucun email/SMS n'est envoyé au client.
+    """
+    def _notify(step: int, total_steps: int, message: str) -> None:
+        if progress_callback:
+            progress_callback(step, total_steps, message)
+
+    sig_norm = str(type_signature or "ELECTRONIQUE").strip().upper()
+    if sig_norm not in ("ELECTRONIQUE", "PAPIER", "PRESENTIEL"):
+        raise ValueError(
+            f"Mode de signature APICIL invalide : {type_signature!r} "
+            "(attendu : ELECTRONIQUE, PAPIER ou PRESENTIEL)."
+        )
+    per_code, per_label = _apicil_normalize_periodicite(periodicite_versement)
+
+    if quantieme is not None:
+        q_check = int(quantieme)
+        if not (1 <= q_check <= 28):
+            raise ValueError(f"Quantième invalide ({q_check}) : attendu entre 1 et 28.")
+
+    gross_amt = round(float(montant_brut or 0.0), 2)
+    if gross_amt <= 0.0:
+        raise ValueError("Le montant brut du versement programmé doit être strictement positif.")
+
+    fee_rate = round(float(taux_frais or 0.0), 4)
+    if not repartition_fonds:
+        raise ValueError("Aucun support fourni pour la répartition du versement programmé.")
+
+    cid = str(contrat_id or "").strip()
+    total_steps = 4
+    _notify(1, total_steps, f"Authentification et lecture des paramètres VP APICIL ({cid})...")
+    ctx = fetch_apicil_vp_context(
+        apicil_username=apicil_username,
+        apicil_password=apicil_password,
+        contrat_id=cid,
+        otp=otp,
+        remember_device=remember_device,
+        timeout=timeout,
+        device_vault_path=device_vault_path,
+    )
+    session: requests.Session = ctx["_session"]
+    raw_ibans: list[dict] = ctx["_raw_ibans"]
+
+    active_q = (ctx.get("active_vp") or {}).get("quantieme") if isinstance(ctx.get("active_vp"), dict) else None
+    q_int = int(quantieme) if quantieme is not None else int(active_q or 10)
+    if not (1 <= q_int <= 28):
+        q_int = 10
+
+    _notify(2, total_steps, "Contrôle d'éligibilité, des minimums et des frais...")
+    if not ctx["eligible"]:
+        elig_msg = (
+            (ctx.get("eligible_payload") or {}).get("message")
+            or f"code {(ctx.get('eligible_payload') or {}).get('code')}"
+        )
+        raise RuntimeError(f"Le contrat APICIL {cid} n'est pas éligible au versement programmé ({elig_msg}).")
+
+    min_amt = float((ctx.get("min_by_periodicite") or {}).get(per_code) or 0.0)
+    if min_amt > 0.0 and gross_amt < min_amt:
+        raise ValueError(
+            f"Montant ({gross_amt:.2f} €) inférieur au minimum APICIL pour la périodicité "
+            f"{per_label} ({min_amt:.2f} €)."
+        )
+
+    tx_min = float(ctx.get("taux_frais_min") or 0.0)
+    tx_max = float(ctx.get("taux_frais_max") or 5.0)
+    if fee_rate < tx_min - 1e-6 or fee_rate > tx_max + 1e-6:
+        raise ValueError(
+            f"Taux de frais ({fee_rate:.2f} %) hors bornes APICIL [{tx_min:.2f} % ; {tx_max:.2f} %]."
+        )
+
+    _notify(3, total_steps, "Vérification des supports éligibles au versement programmé...")
+    by_isin_in: dict[str, dict] = {}
+    for sup in (ctx.get("eligible_input_supports") or []):
+        s_isin = str(sup.get("code") or "").strip().upper()
+        if s_isin:
+            by_isin_in[s_isin] = sup
+
+    clean_alloc: list[dict] = []
+    for item in repartition_fonds:
+        raw_isin = str(item.get("isin") or item.get("code_isin") or item.get("Code ISIN") or "").strip().upper()
+        raw_nom = str(item.get("nom") or item.get("support") or item.get("Support") or raw_isin).strip()
+        raw_pct = item.get("pourcentage")
+        if raw_pct is None:
+            raw_pct = item.get("pct", item.get("poids_pct", 0.0))
+        pct = float(raw_pct or 0.0)
+        if pct <= 0.0:
+            continue
+        if not raw_isin:
+            raise ValueError(f"Code ISIN requis pour le support : {raw_nom}.")
+        clean_alloc.append({"isin": raw_isin, "nom": raw_nom, "pct": pct})
+
+    if not clean_alloc:
+        raise ValueError("Aucun support avec un pourcentage > 0 %.")
+
+    pct_sum = sum(r["pct"] for r in clean_alloc)
+    if abs(pct_sum - 100.0) > 0.05:
+        raise ValueError(
+            f"La somme des pourcentages de répartition doit valoir 100 % (actuel : {pct_sum:.2f} %)."
+        )
+
+    pcts_rounded = [round(r["pct"] / pct_sum * 100.0, 2) for r in clean_alloc]
+    pct_diff = round(100.0 - sum(pcts_rounded), 2)
+    if abs(pct_diff) > 0.0:
+        idx_max_p = max(range(len(pcts_rounded)), key=lambda i: pcts_rounded[i])
+        pcts_rounded[idx_max_p] = round(pcts_rounded[idx_max_p] + pct_diff, 2)
+
+    warnings: list[str] = []
+    reinvest_api: list[dict] = []
+    supports_out: list[dict] = []
+    seen_isins: set[str] = set()
+    net_amt = round(gross_amt * (1.0 - fee_rate / 100.0), 2)
+
+    for entry, pct_out in zip(clean_alloc, pcts_rounded):
+        isin_u = entry["isin"]
+        if isin_u in seen_isins:
+            raise ValueError(f"Support en doublon dans la répartition : {isin_u}.")
+        seen_isins.add(isin_u)
+
+        matched_in = by_isin_in.get(isin_u)
+        if matched_in is None:
+            raise ValueError(
+                f"Le support « {entry['nom']} » ({isin_u}) n'est pas éligible au versement programmé "
+                f"sur le contrat APICIL {cid}."
+            )
+        if matched_in.get("specifique"):
+            warnings.append(
+                f"Support spécifique détecté : {matched_in.get('libelle') or isin_u} ({isin_u})."
+            )
+        reinvest_api.append({"codeIsinSupport": isin_u, "pourcentage": pct_out})
+        supports_out.append(
+            {
+                "code_isin": isin_u,
+                "libelle": str(matched_in.get("libelle") or entry["nom"]).strip(),
+                "type_support": str(matched_in.get("typeSupport") or "").strip(),
+                "pourcentage": pct_out,
+                "montant_net_estime": round(net_amt * pct_out / 100.0, 2),
+            }
+        )
+
+    # IBAN de prélèvement (en mémoire pour POST/PUT, masqué dans les previews)
+    donnees_bancaires: dict[str, str] = {}
+    iban_masked = ""
+    if raw_ibans:
+        eff_idx = iban_index if 0 <= iban_index < len(raw_ibans) else 0
+        chosen_iban = raw_ibans[eff_idx]
+        raw_iban_str = str(chosen_iban.get("iban") or "").strip()
+        donnees_bancaires = {
+            "bic": str(chosen_iban.get("bic") or "").strip(),
+            "iban": raw_iban_str,
+            "titulaire": str(chosen_iban.get("titulaire") or "").strip(),
+        }
+        iban_masked = _apicil_mask_iban(raw_iban_str)
+    else:
+        warnings.append(
+            "Aucun IBAN pré-enregistré retourné par /contrat/{id} : vérifiez le mandat SEPA dans APICIL Hub."
+        )
+
+    of_key = str(origine_fonds_key or "ofRevenusPro").strip()
+    valid_of_keys = {
+        "ofRevenusPro",
+        "ofAutresPlacements",
+        "ofVenteImmobiliere",
+        "ofCessionActifs",
+        "ofBiensMobiliers",
+        "ofSuccessionDonation",
+        "ofDonation",
+        "ofTresorerieEntreprise",
+        "ofAutre",
+    }
+    if of_key not in valid_of_keys:
+        of_key = "ofRevenusPro"
+    origine_payload: dict = {
+        of_key: gross_amt,
+        "ofAutreCommentaire": (str(origine_fonds_commentaire or "").strip() or None) if of_key == "ofAutre" else None,
+    }
+
+    save_payload: dict = {
+        "contratId": cid,
+        "typeVersement": "PROGRAMME",
+        "modePaiement": "P",
+        "modeInvestissement": "CHOIX",
+        "montant": gross_amt,
+        "periodicite": per_label,
+        "quantieme": q_int,
+        "fraisPartTaux": {"apporteur": 0, "compagnie": 0},
+        "tauxDerogatoire": fee_rate,
+        "typeDerogation": "DEROGATION_SUR_TOUTE_PART_AM" if fee_rate > 0.0 else None,
+        "origineDesFonds": origine_payload,
+        "typeSignature": sig_norm,
+        "donneesBancaires": donnees_bancaires,
+    }
+    if ctx.get("typelibre", True):
+        save_payload["repartitionInvestissement"] = reinvest_api
+
+    # IMPORTANT (bundle officiel EEe) : sur PERIN, `deduction` = renoncerDeductibiliteVP !
+    if str(ctx.get("type_produit") or "").upper() == "PERIN":
+        if ctx.get("depasse_limite_age_deductibilite"):
+            renoncer = True
+        elif per_deductible is None:
+            renoncer = False
+        else:
+            renoncer = not bool(per_deductible)
+        save_payload["deduction"] = renoncer
+        save_payload["typeDeductibilite"] = "" if renoncer else str(per_type_deductibilite or "1")
+
+    preview_payload = json.loads(json.dumps(save_payload))
+    if isinstance(preview_payload.get("donneesBancaires"), dict) and preview_payload["donneesBancaires"].get("iban"):
+        preview_payload["donneesBancaires"]["iban"] = iban_masked
+
+    existing_draft = ctx.get("existing_draft")
+    existing_draft_id = _apicil_get_draft_id(existing_draft)
+    recap_url = _apicil_build_vp_recap_url(cid, type_signature=sig_norm, suspend=False)
+
+    if dry_run:
+        return {
+            "status": "DRY_RUN_VALIDATED",
+            "saved": False,
+            "mode": "dry_run",
+            "contrat_id": cid,
+            "nom_contrat": ctx.get("nom_contrat", ""),
+            "type_produit": ctx.get("type_produit", ""),
+            "periodicite": per_label,
+            "quantieme": q_int,
+            "montant_brut": gross_amt,
+            "taux_frais": fee_rate,
+            "montant_net_estime": net_amt,
+            "type_signature": sig_norm,
+            "iban_masked": iban_masked,
+            "existing_draft_id": existing_draft_id,
+            "recap_url": recap_url,
+            "warnings": warnings,
+            "supports": supports_out,
+            "save_payload_preview": preview_payload,
+            "trusted_device_saved": bool(ctx.get("trusted_device_saved")),
+        }
+
+    if existing_draft_id and not overwrite_existing:
+        raise RuntimeError(
+            f"Un brouillon de versement programmé APICIL existe déjà (ID {existing_draft_id}). "
+            "Activez la mise à jour du brouillon existant ou supprimez-le avant d'en créer un nouveau."
+        )
+
+    _notify(
+        4,
+        total_steps,
+        (
+            f"Mise à jour du brouillon VP APICIL #{existing_draft_id} (sans envoi client)..."
+            if existing_draft_id
+            else "Enregistrement du brouillon VP sur APICIL Hub (sans envoi client)..."
+        ),
+    )
+    req_headers = {"correlation": secrets.token_hex(8), "Content-Type": "application/json"}
+    if existing_draft_id:
+        mode = "updated"
+        r_save = session.put(
+            f"{APICIL_HUB_BASE}/versement/asigner/{existing_draft_id}",
+            json=save_payload,
+            headers=req_headers,
+            timeout=timeout,
+        )
+        _raise_apicil_http_error(r_save, f"PUT /versement/asigner/{existing_draft_id}", request_payload=preview_payload)
+    else:
+        mode = "created"
+        r_save = session.post(
+            f"{APICIL_HUB_BASE}/versement/asigner",
+            json=save_payload,
+            headers=req_headers,
+            timeout=timeout,
+        )
+        _raise_apicil_http_error(r_save, "POST /versement/asigner", request_payload=preview_payload)
+
+    operation_id = existing_draft_id
+    try:
+        save_resp_data = r_save.json() if (r_save.text or "").strip() else {}
+    except ValueError:
+        save_resp_data = {}
+    if isinstance(save_resp_data, dict):
+        new_id = _apicil_get_draft_id(save_resp_data)
+        if new_id:
+            operation_id = new_id
+
+    if not operation_id:
+        r_conf = session.get(
+            f"{APICIL_HUB_BASE}/versement/contrat/{cid}/existe",
+            params={"type": "PROGRAMME"},
+            headers={"correlation": secrets.token_hex(8)},
+            timeout=timeout,
+        )
+        if r_conf.status_code == 200 and (r_conf.text or "").strip():
+            try:
+                conf_drafts = _apicil_normalize_existing_drafts(r_conf.json())
+                operation_id = _apicil_get_draft_id(conf_drafts[0] if conf_drafts else None)
+            except ValueError:
+                pass
+
+    bulletin_pdf_bytes: bytes | None = None
+    bulletin_pdf_filename = ""
+    if operation_id:
+        try:
+            session.post(
+                f"{APICIL_HUB_BASE}/interne/operation/{operation_id}/etape",
+                json={"etape": "recapitulatif_operation"},
+                headers={"correlation": secrets.token_hex(8), "Content-Type": "application/json"},
+                timeout=timeout,
+            )
+        except Exception:
+            pass
+
+        try:
+            r_bul = session.get(
+                f"{APICIL_HUB_BASE}/versement/{operation_id}/bulletin",
+                headers={"correlation": secrets.token_hex(8), "Accept": "application/pdf"},
+                timeout=timeout,
+            )
+            if r_bul.status_code == 200 and r_bul.content and r_bul.content.startswith(b"%PDF"):
+                bulletin_pdf_bytes = r_bul.content
+                bulletin_pdf_filename = f"Bulletin_VP_APICIL_{cid}_{operation_id}.pdf"
+        except Exception:
+            pass
+
+    return {
+        "status": "SAVED_DRAFT",
+        "saved": True,
+        "mode": mode,
+        "operation_id": operation_id,
+        "contrat_id": cid,
+        "nom_contrat": ctx.get("nom_contrat", ""),
+        "type_produit": ctx.get("type_produit", ""),
+        "periodicite": per_label,
+        "quantieme": q_int,
+        "montant_brut": gross_amt,
+        "taux_frais": fee_rate,
+        "montant_net_estime": net_amt,
+        "type_signature": sig_norm,
+        "iban_masked": iban_masked,
+        "recap_url": recap_url,
+        "bulletin_pdf_bytes": bulletin_pdf_bytes,
+        "bulletin_pdf_filename": bulletin_pdf_filename,
+        "warnings": warnings,
+        "supports": supports_out,
+        "save_payload_preview": preview_payload,
+        "trusted_device_saved": bool(ctx.get("trusted_device_saved")),
+    }
+
+
+def suspend_apicil_vp_draft(
+    apicil_username: str,
+    apicil_password: str,
+    contrat_id: str,
+    type_signature: str = "ELECTRONIQUE",
+    dry_run: bool = False,
+    otp: str | None = None,
+    remember_device: bool = True,
+    timeout: int = 25,
+    device_vault_path: Path = APICIL_DEVICE_VAULT_PATH,
+) -> dict:
+    """
+    Prépare et enregistre en brouillon la suppression/suspension d'un versement programmé actif
+    sur APICIL Hub (`POST /versement/retireroption/asigner`). N'appelle JAMAIS `/transmettre`.
+    """
+    sig_norm = str(type_signature or "ELECTRONIQUE").strip().upper()
+    if sig_norm not in ("ELECTRONIQUE", "PAPIER", "PRESENTIEL"):
+        raise ValueError(
+            f"Mode de signature APICIL invalide : {type_signature!r} "
+            "(attendu : ELECTRONIQUE, PAPIER ou PRESENTIEL)."
+        )
+
+    cid = str(contrat_id or "").strip()
+    ctx = fetch_apicil_vp_context(
+        apicil_username=apicil_username,
+        apicil_password=apicil_password,
+        contrat_id=cid,
+        otp=otp,
+        remember_device=remember_device,
+        timeout=timeout,
+        device_vault_path=device_vault_path,
+    )
+    if not ctx.get("has_active_vp"):
+        raise RuntimeError(f"Aucun versement programmé actif détecté sur le contrat APICIL {cid}.")
+
+    save_payload = {
+        "contratId": int(cid) if cid.isdigit() else cid,
+        "typeSignature": sig_norm,
+    }
+    recap_url = _apicil_build_vp_recap_url(cid, type_signature=sig_norm, suspend=True)
+
+    if dry_run:
+        return {
+            "status": "DRY_RUN_VALIDATED",
+            "saved": False,
+            "action": "suspend",
+            "contrat_id": cid,
+            "type_signature": sig_norm,
+            "active_vp": ctx.get("active_vp"),
+            "recap_url": recap_url,
+            "save_payload_preview": save_payload,
+            "trusted_device_saved": bool(ctx.get("trusted_device_saved")),
+        }
+
+    session: requests.Session = ctx["_session"]
+    r_save = session.post(
+        f"{APICIL_HUB_BASE}/versement/retireroption/asigner",
+        json=save_payload,
+        headers={"correlation": secrets.token_hex(8), "Content-Type": "application/json"},
+        timeout=timeout,
+    )
+    _raise_apicil_http_error(r_save, "POST /versement/retireroption/asigner", request_payload=save_payload)
+
+    operation_id = ""
+    try:
+        data = r_save.json() if (r_save.text or "").strip() else {}
+        if isinstance(data, dict):
+            operation_id = _apicil_get_draft_id(data)
+    except ValueError:
+        pass
+
+    bulletin_pdf_bytes: bytes | None = None
+    bulletin_pdf_filename = ""
+    if operation_id:
+        try:
+            session.post(
+                f"{APICIL_HUB_BASE}/interne/operation/{operation_id}/etape",
+                json={"etape": "recapitulatif_operation"},
+                headers={"correlation": secrets.token_hex(8), "Content-Type": "application/json"},
+                timeout=timeout,
+            )
+        except Exception:
+            pass
+        try:
+            r_bul = session.get(
+                f"{APICIL_HUB_BASE}/versement/{operation_id}/bulletin",
+                headers={"correlation": secrets.token_hex(8), "Accept": "application/pdf"},
+                timeout=timeout,
+            )
+            if r_bul.status_code == 200 and r_bul.content and r_bul.content.startswith(b"%PDF"):
+                bulletin_pdf_bytes = r_bul.content
+                bulletin_pdf_filename = f"Bulletin_Suspension_VP_APICIL_{cid}_{operation_id}.pdf"
+        except Exception:
+            pass
+
+    return {
+        "status": "SAVED_DRAFT",
+        "saved": True,
+        "action": "suspend",
+        "operation_id": operation_id,
+        "contrat_id": cid,
+        "type_signature": sig_norm,
+        "recap_url": recap_url,
+        "bulletin_pdf_bytes": bulletin_pdf_bytes,
+        "bulletin_pdf_filename": bulletin_pdf_filename,
+        "save_payload_preview": save_payload,
+        "trusted_device_saved": bool(ctx.get("trusted_device_saved")),
+    }
+
+
+def delete_apicil_vp_draft(
+    apicil_username: str,
+    apicil_password: str,
+    operation_id: str | int,
+    supprimer_activite: bool = True,
+    otp: str | None = None,
+    remember_device: bool = True,
+    timeout: int = 20,
+    device_vault_path: Path = APICIL_DEVICE_VAULT_PATH,
+) -> dict:
+    """Supprime/abandonne un brouillon de versement programmé existant sur APICIL Hub."""
+    op_id = str(operation_id or "").strip()
+    if not op_id:
+        raise ValueError("L'identifiant de l'opération APICIL (operation_id) est requis.")
+
+    apicil_ctx = authenticate_apicil(
+        apicil_username,
+        apicil_password,
+        otp=otp,
+        remember_device=remember_device,
+        timeout=timeout,
+        device_vault_path=device_vault_path,
+    )
+    session: requests.Session = apicil_ctx["session"]
+    r_del = session.delete(
+        f"{APICIL_HUB_BASE}/versement/{op_id}",
+        params={"supprimerActivite": "true" if supprimer_activite else "false"},
+        headers={"correlation": secrets.token_hex(8)},
+        timeout=timeout,
+    )
+    _raise_apicil_http_error(r_del, f"DELETE /versement/{op_id}")
+    return {"deleted": True, "operation_id": op_id}
 
 
 # =============================================================================

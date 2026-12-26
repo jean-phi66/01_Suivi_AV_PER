@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -619,6 +620,17 @@ def _format_candidates(df_subset: pd.DataFrame) -> list[dict[str, Any]]:
     return candidates
 
 
+def normalize_search_text(text: object) -> str:
+    """Normalise un texte pour la recherche tolérante (sans accents, casse, tirets/apostrophes)."""
+    raw = str(text or "").strip()
+    if not raw:
+        return ""
+    decomposed = unicodedata.normalize("NFD", raw)
+    no_marks = "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
+    cleaned = re.sub(r"[-'’]+", " ", no_marks)
+    return " ".join(cleaned.casefold().split())
+
+
 def resolve_contract_selection(
     dataset: dict[str, Any],
     client: str | None = None,
@@ -641,14 +653,21 @@ def resolve_contract_selection(
     work = df_contrats.copy()
 
     if client:
-        client_q = client.strip().lower()
-        holders_lower = work["Titulaire(s)"].astype(str).str.strip().str.lower()
-        exact_mask = holders_lower == client_q
+        client_norm = normalize_search_text(client)
+        tokens = client_norm.split()
+        holders_norm = work["Titulaire(s)"].apply(normalize_search_text)
+        exact_mask = holders_norm == client_norm
         if exact_mask.any():
             work = work[exact_mask].copy()
         else:
-            sub_mask = holders_lower.str.contains(re.escape(client_q), na=False)
-            work = work[sub_mask].copy()
+            sub_mask = holders_norm.str.contains(re.escape(client_norm), na=False)
+            if sub_mask.any():
+                work = work[sub_mask].copy()
+            elif tokens:
+                tok_mask = holders_norm.apply(lambda h: all(tok in h for tok in tokens))
+                work = work[tok_mask].copy()
+            else:
+                work = work.iloc[0:0].copy()
         if work.empty:
             raise ContractLookupError(f"Aucun client ne correspond à '{client}'.")
 

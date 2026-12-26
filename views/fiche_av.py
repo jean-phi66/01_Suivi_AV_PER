@@ -15,6 +15,10 @@ from pathlib import Path
 import PyPDF2
 from pdfrw import PdfDict, PdfName, PdfObject, PdfReader, PdfString, PdfWriter
 from config import FONDS_CATALOGUE_FILE, MANDATAIRE_FILE, REAL_DATA_FONDS_PATH
+from fonds_modeles_utils import (
+    merge_model_list_funds_into_available,
+    render_fiche_model_list_picker,
+)
 from gemini_secret import load_gemini_api_key
 from suravenir_arbitrage_ui import render_suravenir_arbitrage_section
 
@@ -621,6 +625,9 @@ def main():
             catalogue_df = pd.DataFrame(columns=["Nom", "Code ISIN"])
 
         available_funds_df = pd.concat([top_funds_df, catalogue_df], ignore_index=True).drop_duplicates()
+        available_funds_df, compatible_model_lists = merge_model_list_funds_into_available(
+            available_funds_df, operation_key="arbitrage"
+        )
         if available_funds_df.empty:
             ss["arbitrage_manual_invest_rows"] = []
         else:
@@ -634,6 +641,11 @@ def main():
                 return f"{name} ({isin})" if isin else name
 
             available_funds_df["Label"] = available_funds_df.apply(_label_row, axis=1)
+            render_fiche_model_list_picker(
+                available_funds_df,
+                compatible_model_lists,
+                widget_prefix="fiche_av_ml",
+            )
             options = sorted(available_funds_df["Label"].unique())
             selected_default = ss.get("arbitrage_manual_funds", []) or []
             df_prev_invest = ss.get("arbitrage_manual_invest_df", pd.DataFrame())

@@ -95,6 +95,8 @@ REAL_DATA_FONDS_PATH = str(_FONDS_DIR) + os.sep
 REAL_DATA_OPERATIONS_PATH = str(_OPERATIONS_DIR) + os.sep
 REAL_DATA_ANNEXES_PATH = str(_ANNEXES_DIR) + os.sep
 REAL_DATA_OLD_PATH = str(_OLD_DIR) + os.sep
+_FONDS_MODELES_DIR = _FONDS_DIR / "listes_types"
+REAL_DATA_FONDS_MODELES_DIR = _FONDS_MODELES_DIR
 
 
 def _resolve_demo_file(filename: str) -> str:
@@ -114,9 +116,33 @@ DEMO_DATA_ALLOCATIONS_FILE = _resolve_demo_file("DEMO_Export_situations_detaille
 # Fichiers de paramétrage persistants
 CONTRACT_FILTERS_FILE = DEFAULTS_DIR / "contract_filters.json"
 FONDS_CATALOGUE_FILE = DEFAULTS_DIR / "fonds_catalogue.json"
+FONDS_ELIGIBILITE_CONTRATS_FILE = DEFAULTS_DIR / "fonds_eligibilite_contrats.json"
+LISTES_FONDS_TYPES_FILE = DEFAULTS_DIR / "listes_fonds_types.json"
 MANDATAIRE_FILE = DEFAULTS_DIR / "mandataire.json"
+PRIVACY_CONFIG_FILE = DEFAULTS_DIR / "privacy_config.json"
+ANONYMIZE_VAULT_FILE = (
+    Path(os.getenv("SUIVI_ANONYMIZE_VAULT", "")).expanduser().resolve()
+    if os.getenv("SUIVI_ANONYMIZE_VAULT", "").strip()
+    else (DEFAULTS_DIR / "anonymize_vault.json")
+)
 TYPAGE_FONDS_FILE = DEFAULTS_DIR / "typage_fonds_portefeuille.json"
 UPDATE_CONFIG_FILE = DATA_DIR / "update_config.json"
+
+# Modèles PDF AcroForm accessibles à l'utilisateur
+PDF_TEMPLATES_SEED_DIR = APP_DIR / "pdf"
+PDF_TEMPLATES_DIR = DATA_DIR / "pdf"
+
+
+def resolve_pdf_template_path(relative_path: str) -> Path:
+    """Résout un modèle PDF en cherchant d'abord dans `PDF_TEMPLATES_DIR`, puis dans `PDF_TEMPLATES_SEED_DIR`."""
+    rel = Path(relative_path)
+    user_candidate = PDF_TEMPLATES_DIR / rel
+    if user_candidate.is_file():
+        return user_candidate
+    seed_candidate = PDF_TEMPLATES_SEED_DIR / rel
+    if seed_candidate.is_file():
+        return seed_candidate
+    return user_candidate
 
 
 def ensure_data_structure() -> None:
@@ -139,6 +165,18 @@ def ensure_data_structure() -> None:
             dst = DEFAULTS_DIR / src.name
             if not dst.exists():
                 shutil.copy2(src, dst)
+
+    if PDF_TEMPLATES_DIR.resolve() != PDF_TEMPLATES_SEED_DIR.resolve() and PDF_TEMPLATES_SEED_DIR.exists():
+        for sub_name in ("AV", "PER"):
+            src_sub = PDF_TEMPLATES_SEED_DIR / sub_name
+            if not src_sub.is_dir():
+                continue
+            dst_sub = PDF_TEMPLATES_DIR / sub_name
+            dst_sub.mkdir(parents=True, exist_ok=True)
+            for src_pdf in src_sub.glob("*.pdf"):
+                dst_pdf = dst_sub / src_pdf.name
+                if not dst_pdf.exists():
+                    shutil.copy2(src_pdf, dst_pdf)
 
 
 if DATA_DIR.resolve() != APP_DIR.resolve():

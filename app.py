@@ -40,6 +40,12 @@ for key in [
 if DEMO_MODE:
     st.warning("🎯 Mode de démonstration activé - Données fictives uniquement")
 
+assistant_local_page = st.Page(
+    page = 'views/assistant_local.py',
+    title = 'Assistant IA (RGPD)',
+    icon='🤖',
+)
+
 data_ingestion_page = st.Page(
     page = 'views/data_ingestion.py',
     title = 'Données',
@@ -49,7 +55,7 @@ data_ingestion_page = st.Page(
 
 extranet_proxeema_page = st.Page(
     page = 'views/extranet_proxeema.py',
-    title = 'Import Proxeema',
+    title = 'Import données',
     icon='🔄'
 )
 
@@ -65,34 +71,10 @@ perfo_page = st.Page(
     icon = '📈'
 )
 
-tri_pdf_page = st.Page(
-    page = 'views/tri_pdf.py',
-    title = "TRI PDF",
-    icon = '📄'
-)
-
-batch_reports_page = st.Page(
-    page = 'views/batch_reports.py',
-    title = "Rapport pdf",
-    icon = '🧾'
-)
-
 pptx_report_page = st.Page(
     page = 'views/pptx_report.py',
-    title = "Bilan PowerPoint",
+    title = "Bilans (PPTX / PDF)",
     icon = '📊'
-)
-
-fiche_per_page = st.Page(
-    page = 'views/fiche_per.py',
-    title = "Arbitrage PER",
-    icon = '📝'
-)
-
-fiche_av_page = st.Page(
-    page = 'views/fiche_av.py',
-    title = "Arbitrage AV",
-    icon = '📝'
 )
 
 composition_page = st.Page(
@@ -121,6 +103,11 @@ vc_page = st.Page(
     page='views/versement_complementaire.py',
     title="Versement complémentaire",
     icon='💶',
+)
+vp_page = st.Page(
+    page='views/versement_programme.py',
+    title="Versement programmé",
+    icon='🔁',
 )
 sous_gestion_page = st.Page(
     page = 'views/sous_gestion.py',
@@ -162,16 +149,22 @@ catalogue_fonds_page = st.Page(
     icon = '🗂️'
 )
 
+listes_fonds_types_page = st.Page(
+    page = 'views/listes_fonds_types.py',
+    title = "Listes de fonds types",
+    icon = '📋'
+)
+
+analyse_liste_fonds_page = st.Page(
+    page = 'views/analyse_liste_fonds.py',
+    title = "Analyse listes types",
+    icon = '🧪'
+)
+
 typage_fonds_page = st.Page(
     page = 'views/typage_fonds_portefeuille.py',
     title = "Typage des fonds du portefeuille",
     icon = '🏷️'
-)
-
-gemini_api_page = st.Page(
-    page = 'views/gemini_api.py',
-    title = "Clé Gemini",
-    icon = '🔐'
 )
 
 app_settings_page = st.Page(
@@ -186,32 +179,17 @@ test_page = st.Page(
     icon='🤓'
 )
 
-show_arbitrage_per = False
-show_arbitrage_av = False
-df_contrat_selected = ss.get("df_contrat_selected")
-if df_contrat_selected is not None and hasattr(df_contrat_selected, "empty") and not df_contrat_selected.empty:
-    if "Enveloppe" in df_contrat_selected.columns:
-        enveloppe = str(df_contrat_selected["Enveloppe"].iloc[0])
-        show_arbitrage_per = "PER" in enveloppe.upper()
-        upper_env = enveloppe.upper()
-        show_arbitrage_av = "AV" in upper_env or "ASSURANCE" in upper_env
-
 nav_items = {
+    "ASSISTANT IA (LOCAL / HYBRIDE)": [assistant_local_page],
     "DONNEES": [data_ingestion_page, extranet_proxeema_page],
     "CLIENT": [client_page, composition_page, perfo_page, projection_page],
     "OPERATIONS": [
         vc_page,
+        vp_page,
         arbitrage_page,
         arbitrage_progressif_page,
-        *[
-            page
-            for page in [
-                fiche_per_page if show_arbitrage_per else None,
-                fiche_av_page if show_arbitrage_av else None,
-            ]
-            if page is not None
-        ],
     ],
+    "Reporting": [pptx_report_page],
     "PORTEFEUILLE SOUS GESTION": [
         sous_gestion_page,
         exposition_page,
@@ -220,14 +198,23 @@ nav_items = {
         performance_fonds_page,
         tri_portefeuille_page,
     ],    
-    "Reporting": [batch_reports_page, pptx_report_page],
-    "ANALYSE PDF": [tri_pdf_page],
-    "PARAMETRES": [catalogue_fonds_page, typage_fonds_page, gemini_api_page, app_settings_page],
+    "PARAMETRES": [catalogue_fonds_page, listes_fonds_types_page, analyse_liste_fonds_page, typage_fonds_page, app_settings_page],
 }
 
+_reload_module_if_modified("operations_ui")
+_reload_module_if_modified("report_generator")
 _proxeema_reloaded = _reload_module_if_modified("proxeema_client")
 _reload_module_if_modified("suravenir_arbitrage_ui", force=_proxeema_reloaded)
+_reload_module_if_modified("apicil_arbitrage_ui", force=_proxeema_reloaded)
+_reload_module_if_modified("fiche_conseil_arbitrage_ui")
+_reload_module_if_modified("fiche_conseil_vp_ui")
 _reload_module_if_modified("docusign_autofill")
+_reload_module_if_modified("analyse_liste_fonds_utils")
+_privacy_reloaded = _reload_module_if_modified("privacy_utils")
+_gateway_reloaded = _reload_module_if_modified("hybrid_privacy_gateway", force=_privacy_reloaded)
+_tools_reloaded = _reload_module_if_modified("suivi_local_tools", force=_privacy_reloaded)
+_reload_module_if_modified("local_llm_client", force=_tools_reloaded or _gateway_reloaded)
+_reload_module_if_modified("mcp_suivi_av_per", force=_tools_reloaded)
 
 pg = st.navigation(nav_items)
 pg.run()

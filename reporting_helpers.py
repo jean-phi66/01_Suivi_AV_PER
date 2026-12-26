@@ -23,6 +23,20 @@ from waterfall_graphs import generate_allocations_waterfall, generate_contrats_w
 
 DEFAULT_MAPPING_PATH = TYPAGE_FONDS_FILE
 SURAVENIR_DETAILS_PATH = Path(REAL_DATA_OPERATIONS_PATH) / "suravenir_contract_details.json"
+SOURCE_RELEVES_LABEL = "Relevés d'opérations"
+
+
+def is_releve_source(source: str | None) -> bool:
+    """Retourne True si la source désigne les relevés d'opérations (libellé actuel ou hérité)."""
+    norm = str(source or "").strip().lower()
+    return norm in {
+        "relevés d'opérations",
+        "releves d'operations",
+        "relevé d'opérations",
+        "releve d'operations",
+        "releve d'operations tri",
+        "relevé d'opérations tri",
+    }
 
 
 def suravenir_details_signature(path: Path = SURAVENIR_DETAILS_PATH) -> tuple:
@@ -197,13 +211,14 @@ def resolve_payment_source(
             gross_pdf = float(gross_raw)
             net_pdf = float(net_raw)
 
-    source_effective = preferred_source
+    req_source = SOURCE_RELEVES_LABEL if is_releve_source(preferred_source) else str(preferred_source or "CSV contrats")
+    source_effective = req_source
     fallback_to_csv = False
-    if preferred_source == "Releve d'operations TRI" and (gross_pdf is None or net_pdf is None):
+    if req_source == SOURCE_RELEVES_LABEL and (gross_pdf is None or net_pdf is None):
         source_effective = "CSV contrats"
         fallback_to_csv = True
 
-    if source_effective == "Releve d'operations TRI":
+    if source_effective == SOURCE_RELEVES_LABEL:
         gross_used = gross_pdf
         net_used = net_pdf
     else:
@@ -403,7 +418,7 @@ def build_evolution_figure(
     gross_used = source_context.get("gross_used")
     source_effective = source_context.get("source_effective", "CSV contrats")
 
-    if source_effective == "Releve d'operations TRI" and tri_analysis is not None:
+    if is_releve_source(source_effective) and tri_analysis is not None:
         movements = tri_analysis.get("movements")
         if movements is not None and not movements.empty and "amount_gross" in movements.columns:
             gross_movements = movements[movements["movement_type"] == "contribution"].copy()
@@ -984,7 +999,7 @@ def build_contract_waterfall_figure(
             df_contrats_upd['Frais'] = 0.0
 
     if (
-        source_context.get('source_effective') == "Releve d'operations TRI"
+        is_releve_source(source_context.get('source_effective'))
         and source_context.get('gross_used') is not None
         and source_context.get('net_used') is not None
     ):

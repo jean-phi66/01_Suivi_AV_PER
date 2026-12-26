@@ -1,0 +1,716 @@
+{
+  "updated_at": "2026-12-19T16:17:47",
+  "source": "Quantalys Optimiz-Portfolio",
+  "contrats": {
+    "CRISTALLIANCE AVENIR": {
+      "id_contrat": 6255,
+      "nom_contrat_quantalys": "Cristalliance Avenir",
+      "partenaire": "SurAvenir",
+      "enveloppe": "Assurance Vie",
+      "sample_contract_ref": "9E 269197960"
+    },
+    "CRISTALLIANCE EVOLUPER": {
+      "id_contrat": 6266,
+      "nom_contrat_quantalys": "Cristalliance EvoluPER",
+      "partenaire": "APICIL EPARGNE RETRAITE",
+      "enveloppe": "Contrat d'épargne retraite PER",
+      "sample_contract_ref": "7027200"
+    },
+    "CRISTALLIANCE EVOLUVIE": {
+      "id_contrat": 6265,
+      "nom_contrat_quantalys": "Cristalliance EvoluVie",
+      "partenaire": "APICIL EPARGNE",
+      "enveloppe": "Assurance Vie",
+      "sample_contract_ref": "4061270"
+    },
+    "PERTINENCE RETRAITE": {
+      "id_contrat": 6259,
+      "nom_contrat_quantalys": "PERtinence Retraite",
+      "partenaire": "SurAvenir",
+      "enveloppe": "Contrat d'épargne retraite PER",
+      "sample_contract_ref": "B7 268965030"
+    }
+  },
+  "fonds": {
+    "QUA000001322": {
+      "nom": "Actif général Suravenir",
+      "statuts": {
+        "CRISTALLIANCE AVENIR": "ouvert",
+        "CRISTALLIANCE EVOLUPER": "indisponible",
+        "CRISTALLIANCE EVOLUVIE": "indisponible",
+        "PERTINENCE RETRAITE": "ouvert"
+      },
+      "checked_at": "2026-12-17T22:21:13"
+    },
+    "FRBCP1262195": {
+      "nom": "Exceltis Rendement Janvier 2027",
+      "statuts": {
+        "CRISTALLIANCE AVENIR": "ouvert",
+        "CRISTALLIANCE EVOLUPER": "ouvert",
+        "CRISTALLIANCE EVOLUVIE": "ouvert",
+        "PERTINENCE RETRAITE": "ouvert"
+      },
+      "checked_at": "2026-12-17T22:21:13"
+    },
+    "FR001400U4S3": {
+      "nom": "Carmignac Credit 2031 A EUR Acc",
+      "statuts": {
+        "CRISTALLIANCE AVENIR": "ouvert",
+        "CRISTALLIANCE EVOLUPER": "ouvert",
+        "CRISTALLIANCE EVOLUVIE": "ouvert",
+        "PERTINENCE RETRAITE": "ouvert"
+      },
+      "checked_at": "2026-12-19T16:17:47"
+    },
+    "FR001400UP68": {
+      "nom": "Tikehau 2031 R-Acc-EUR",
+      "statuts": {
+        "CRISTALLIANCE AVENIR": "ouvert",
+        "CRISTALLIANCE EVOLUPER": "ouvert",
+        "CRISTALLIANCE EVOLUVIE": "ouvert",
+        "PERTINENCE RETRAITE": "ouvert"
+      },
+      "checked_at": "2026-12-17T22:21:13"
+    },
+    "FR001400SJA2": {
+      "nom": "IVO IG 2030 R",
+      "statuts": {
+        "CRISTALLIANCE AVENIR": "ouvert",
+        "CRISTALLIANCE EVOLUPER": "ouvert",
+        "CRISTALLIANCE EVOLUVIE": "ouvert",
+        "PERTINENCE RETRAITE": "ouvert"
+      },
+      "checked_at": "2026-12-17T22:21:13"
+    },
+    "FR001400K5J1": {
+      "nom": "FCPR Elevation Miriad Vie A",
+      "statuts": {
+        "CRISTALLIANCE AVENIR": "ouvert",
+        "CRISTALLIANCE EVOLUPER": "ouvert",
+        "CRISTALLIANCE EVOLUVIE": "ouvert",
+        "PERTINENCE RETRAITE": "ouvert"
+      },
+      "checked_at": "2026-12-19T16:17:47"
+    },
+    "FR0013301553": {
+      "nom": "Eurazeo Private Value Europe 3 C",
+      "statuts": {
+        "CRISTALLIANCE AVENIR": "ouvert",
+        "CRISTALLIANCE EVOLUPER": "indisponible",
+        "CRISTALLIANCE EVOLUVIE": "ouvert",
+        "PERTINENCE RETRAITE": "ouvert"
+      },
+      "checked_at": "2026-12-17T22:21:13"
+    },
+    "FR0013533619": {
+      "nom": "FCPR Apeo A",
+      "statuts": {
+        "CRISTALLIANCE AVENIR": "ouvert",
+        "CRISTALLIANCE EVOLUPER": "indisponible",
+        "CRISTALLIANCE EVOLUVIE": "indisponible",
+        "PERTINENCE RETRAITE": "ouvert"
+      },
+      "checked_at": "2026-12-19T16:17:47"
+    },
+    "LU0068578508": {
+      "nom": "First Eagle Amundi International Fund AU",
+      "statuts": {
+        "CRISTALLIANCE AVENIR": "ouvert",
+        "CRISTALLIANCE EVOLUPER": "ouvert",
+        "CRISTALLIANCE EVOLUVIE": "ouvert",
+        "PERTINENCE RETRAITE": "ouvert"
+      },
+      "checked_at": "2026-12-17T22:21:13"
+    },
+    "LU1261432659": {
+      "nom": "FF World Fund A Acc EUR",
+      "statuts": {
+        "CRISTALLIANCE AVENIR": "ouvert",
+        "CRISTALLIANCE EVOLUPER": "ouvert",
+        "CRISTALLIANCE EVOLUVIE": "ouvert",
+        "PERTINENCE RETRAITE": "ouvert"
+      },
+      "checked_at": "2026-12-17T22:21:13"
+    },
+    "LU0171296949": {
+      "nom": "BlackRock US Flexible Equity Fund E2",
+      "statuts": {
+        "CRISTALLIANCE AVENIR": "ouvert",
+        "CRISTALLIANCE EVOLUPER": "indisponible",
+        "CRISTALLIANCE EVOLUVIE": "indisponible",
+        "PERTINENCE RETRAITE": "ouvert"
+      },
+      "checked_at": "2026-12-17T22:21:13"
+    },
+    "LU0054578231": {
+      "nom": "BGF Systematic Global SmallCap A2 USD",
+      "statuts": {
+        "CRISTALLIANCE AVENIR": "ouvert",
+        "CRISTALLIANCE EVOLUPER": "ouvert",
+        "CRISTALLIANCE EVOLUVIE": "ouvert",
+        "PERTINENCE RETRAITE": "ouvert"
+      },
+      "checked_at": "2026-12-17T22:21:13"
+    },
+    "FR0010752543": {
+      "nom": "Lazard Credit Fi SRI RVC EUR",
+      "statuts": {
+        "CRISTALLIANCE AVENIR": "ouvert",
+        "CRISTALLIANCE EVOLUPER": "ouvert",
+        "CRISTALLIANCE EVOLUVIE": "ouvert",
+        "PERTINENCE RETRAITE": "ouvert"
+      },
+      "checked_at": "2026-12-19T16:17:47"
+    },
+    "FR0010697532": {
+      "nom": "Keren Corporate C",
+      "statuts": {
+        "CRISTALLIANCE AVENIR": "ouvert",
+        "CRISTALLIANCE EVOLUPER": "ouvert",
+        "CRISTALLIANCE EVOLUVIE": "ouvert",
+        "PERTINENCE RETRAITE": "ouvert"
+      },
+      "checked_at": "2026-12-19T16:17:47"
+    },
+    "FR0013460920": {
+      "nom": "EdR SICAV Short Duration Credit A EUR",
+      "statuts": {
+        "CRISTALLIANCE AVENIR": "ouvert",
+        "CRISTALLIANCE EVOLUPER": "ouvert",
+        "CRISTALLIANCE EVOLUVIE": "ouvert",
+        "PERTINENCE RETRAITE": "ouvert"
+      },
+      "checked_at": "2026-12-19T16:17:47"
+    },
+    "LU1623762843": {
+      "nom": "Carmignac Pf Credit A EUR Acc",
+      "statuts": {
+        "CRISTALLIANCE AVENIR": "ouvert",
+        "CRISTALLIANCE EVOLUPER": "ouvert",
+        "CRISTALLIANCE EVOLUVIE": "ouvert",
+        "PERTINENCE RETRAITE": "ouvert"
+      },
+      "checked_at": "2026-12-19T16:17:47"
+    },
+    "LU1876460905": {
+      "nom": "Axiom Obligataire RC EUR(v)",
+      "statuts": {
+        "CRISTALLIANCE AVENIR": "ouvert",
+        "CRISTALLIANCE EVOLUPER": "indisponible",
+        "CRISTALLIANCE EVOLUVIE": "ouvert",
+        "PERTINENCE RETRAITE": "ouvert"
+      },
+      "checked_at": "2026-12-19T16:17:47"
+    },
+    "FR0007008750": {
+      "nom": "R-co Conviction Credit Euro C EUR",
+      "statuts": {
+        "CRISTALLIANCE AVENIR": "ouvert",
+        "CRISTALLIANCE EVOLUPER": "ouvert",
+        "CRISTALLIANCE EVOLUVIE": "ouvert",
+        "PERTINENCE RETRAITE": "ouvert"
+      },
+      "checked_at": "2026-12-19T16:17:47"
+    },
+    "LU1623763221": {
+      "nom": "Carmignac Pf EM Debt A EUR Acc",
+      "statuts": {
+        "CRISTALLIANCE AVENIR": "ouvert",
+        "CRISTALLIANCE EVOLUPER": "indisponible",
+        "CRISTALLIANCE EVOLUVIE": "indisponible",
+        "PERTINENCE RETRAITE": "ouvert"
+      },
+      "checked_at": "2026-12-19T16:17:47"
+    },
+    "FR00140120M2": {
+      "nom": "EdR SICAV Millesima 2032 A EUR",
+      "statuts": {
+        "CRISTALLIANCE AVENIR": "ouvert",
+        "CRISTALLIANCE EVOLUPER": "ouvert",
+        "CRISTALLIANCE EVOLUVIE": "ouvert",
+        "PERTINENCE RETRAITE": "ouvert"
+      },
+      "checked_at": "2026-12-19T16:17:47"
+    },
+    "FR0014010IG3": {
+      "nom": "Sycoyield 2032 RC",
+      "statuts": {
+        "CRISTALLIANCE AVENIR": "ouvert",
+        "CRISTALLIANCE EVOLUPER": "indisponible",
+        "CRISTALLIANCE EVOLUVIE": "ouvert",
+        "PERTINENCE RETRAITE": "ouvert"
+      },
+      "checked_at": "2026-12-19T16:17:47"
+    },
+    "FR0014010ET5": {
+      "nom": "IVO 2032 P",
+      "statuts": {
+        "CRISTALLIANCE AVENIR": "ouvert",
+        "CRISTALLIANCE EVOLUPER": "ouvert",
+        "CRISTALLIANCE EVOLUVIE": "ouvert",
+        "PERTINENCE RETRAITE": "ouvert"
+      },
+      "checked_at": "2026-12-19T16:17:47"
+    },
+    "FR0014013NN3": {
+      "nom": "Keren 2032 C",
+      "statuts": {
+        "CRISTALLIANCE AVENIR": "ouvert",
+        "CRISTALLIANCE EVOLUPER": "ouvert",
+        "CRISTALLIANCE EVOLUVIE": "ouvert",
+        "PERTINENCE RETRAITE": "ouvert"
+      },
+      "checked_at": "2026-12-19T16:17:47"
+    },
+    "FR0014010TQ9": {
+      "nom": "Sunny US Corporate 2031 R",
+      "statuts": {
+        "CRISTALLIANCE AVENIR": "ouvert",
+        "CRISTALLIANCE EVOLUPER": "ouvert",
+        "CRISTALLIANCE EVOLUVIE": "ouvert",
+        "PERTINENCE RETRAITE": "ouvert"
+      },
+      "checked_at": "2026-12-19T16:17:47"
+    },
+    "FR0014010ZY0": {
+      "nom": "Coloc Selection A",
+      "statuts": {
+        "CRISTALLIANCE AVENIR": "ouvert",
+        "CRISTALLIANCE EVOLUPER": "indisponible",
+        "CRISTALLIANCE EVOLUVIE": "indisponible",
+        "PERTINENCE RETRAITE": "ouvert"
+      },
+      "checked_at": "2026-12-19T16:17:47"
+    },
+    "FR001400A217": {
+      "nom": "Territoires Avenir",
+      "statuts": {
+        "CRISTALLIANCE AVENIR": "ouvert",
+        "CRISTALLIANCE EVOLUPER": "indisponible",
+        "CRISTALLIANCE EVOLUVIE": "indisponible",
+        "PERTINENCE RETRAITE": "ouvert"
+      },
+      "checked_at": "2026-12-19T16:17:47"
+    },
+    "QUA000006529": {
+      "nom": "Epargne Pierre",
+      "statuts": {
+        "CRISTALLIANCE AVENIR": "indisponible",
+        "CRISTALLIANCE EVOLUPER": "ouvert",
+        "CRISTALLIANCE EVOLUVIE": "ouvert",
+        "PERTINENCE RETRAITE": "indisponible"
+      },
+      "checked_at": "2026-12-19T16:17:47"
+    },
+    "FR0013403599": {
+      "nom": "SCI Atream Euro Hospitality C",
+      "statuts": {
+        "CRISTALLIANCE AVENIR": "indisponible",
+        "CRISTALLIANCE EVOLUPER": "ouvert",
+        "CRISTALLIANCE EVOLUVIE": "ouvert",
+        "PERTINENCE RETRAITE": "indisponible"
+      },
+      "checked_at": "2026-12-19T16:17:47"
+    },
+    "LU1920211973": {
+      "nom": "Eleva Abs Return Europe Fd A2 EUR Acc",
+      "statuts": {
+        "CRISTALLIANCE AVENIR": "ouvert",
+        "CRISTALLIANCE EVOLUPER": "ouvert",
+        "CRISTALLIANCE EVOLUVIE": "ouvert",
+        "PERTINENCE RETRAITE": "ouvert"
+      },
+      "checked_at": "2026-12-19T16:17:47"
+    },
+    "LU2719142965": {
+      "nom": "Eleva Absolute Return Dynamic A2 EUR acc",
+      "statuts": {
+        "CRISTALLIANCE AVENIR": "ouvert",
+        "CRISTALLIANCE EVOLUPER": "ouvert",
+        "CRISTALLIANCE EVOLUVIE": "ouvert",
+        "PERTINENCE RETRAITE": "ouvert"
+      },
+      "checked_at": "2026-12-19T16:17:47"
+    },
+    "LU1001747408": {
+      "nom": "JPMF Europe Eq Abs Alpha A Perf Acc EUR",
+      "statuts": {
+        "CRISTALLIANCE AVENIR": "ouvert",
+        "CRISTALLIANCE EVOLUPER": "ouvert",
+        "CRISTALLIANCE EVOLUVIE": "ouvert",
+        "PERTINENCE RETRAITE": "ouvert"
+      },
+      "checked_at": "2026-12-19T16:17:47"
+    },
+    "LU1433232854": {
+      "nom": "Pictet TR-Atlas P EUR Acc",
+      "statuts": {
+        "CRISTALLIANCE AVENIR": "ouvert",
+        "CRISTALLIANCE EVOLUPER": "ouvert",
+        "CRISTALLIANCE EVOLUVIE": "ouvert",
+        "PERTINENCE RETRAITE": "ouvert"
+      },
+      "checked_at": "2026-12-19T16:17:47"
+    },
+    "LU2168540636": {
+      "nom": "Eleva Global Bonds Opportunit A2 EUR Acc",
+      "statuts": {
+        "CRISTALLIANCE AVENIR": "ouvert",
+        "CRISTALLIANCE EVOLUPER": "ouvert",
+        "CRISTALLIANCE EVOLUVIE": "ouvert",
+        "PERTINENCE RETRAITE": "ouvert"
+      },
+      "checked_at": "2026-12-19T16:17:47"
+    },
+    "FR0010174144": {
+      "nom": "BDL Rempart C",
+      "statuts": {
+        "CRISTALLIANCE AVENIR": "ouvert",
+        "CRISTALLIANCE EVOLUPER": "ouvert",
+        "CRISTALLIANCE EVOLUVIE": "ouvert",
+        "PERTINENCE RETRAITE": "ouvert"
+      },
+      "checked_at": "2026-12-19T16:17:47"
+    },
+    "LU2722194946": {
+      "nom": "Varenne Long Short A-EUR",
+      "statuts": {
+        "CRISTALLIANCE AVENIR": "ouvert",
+        "CRISTALLIANCE EVOLUPER": "ouvert",
+        "CRISTALLIANCE EVOLUVIE": "ouvert",
+        "PERTINENCE RETRAITE": "ouvert"
+      },
+      "checked_at": "2026-12-19T16:17:47"
+    },
+    "FR001400Y4C3": {
+      "nom": "Echiquier Absolute Return Credit A",
+      "statuts": {
+        "CRISTALLIANCE AVENIR": "ferme",
+        "CRISTALLIANCE EVOLUPER": "ouvert",
+        "CRISTALLIANCE EVOLUVIE": "ouvert",
+        "PERTINENCE RETRAITE": "ferme"
+      },
+      "checked_at": "2026-12-19T16:17:47"
+    },
+    "LU1112771503": {
+      "nom": "Helium Selection B-EUR",
+      "statuts": {
+        "CRISTALLIANCE AVENIR": "ouvert",
+        "CRISTALLIANCE EVOLUPER": "ouvert",
+        "CRISTALLIANCE EVOLUVIE": "ouvert",
+        "PERTINENCE RETRAITE": "ouvert"
+      },
+      "checked_at": "2026-12-19T16:17:47"
+    },
+    "FR0010651224": {
+      "nom": "BDL Convictions C",
+      "statuts": {
+        "CRISTALLIANCE AVENIR": "ouvert",
+        "CRISTALLIANCE EVOLUPER": "ouvert",
+        "CRISTALLIANCE EVOLUVIE": "ouvert",
+        "PERTINENCE RETRAITE": "ouvert"
+      },
+      "checked_at": "2026-12-19T16:17:47"
+    },
+    "FR0007495049": {
+      "nom": "HMG Rendement D",
+      "statuts": {
+        "CRISTALLIANCE AVENIR": "ouvert",
+        "CRISTALLIANCE EVOLUPER": "ouvert",
+        "CRISTALLIANCE EVOLUVIE": "ouvert",
+        "PERTINENCE RETRAITE": "ouvert"
+      },
+      "checked_at": "2026-12-19T16:17:47"
+    },
+    "LU2358389745": {
+      "nom": "Varenne Global A EUR",
+      "statuts": {
+        "CRISTALLIANCE AVENIR": "ouvert",
+        "CRISTALLIANCE EVOLUPER": "ouvert",
+        "CRISTALLIANCE EVOLUVIE": "ouvert",
+        "PERTINENCE RETRAITE": "ouvert"
+      },
+      "checked_at": "2026-12-19T16:17:47"
+    },
+    "LU2358392376": {
+      "nom": "Varenne Valeur A EUR",
+      "statuts": {
+        "CRISTALLIANCE AVENIR": "ouvert",
+        "CRISTALLIANCE EVOLUPER": "ouvert",
+        "CRISTALLIANCE EVOLUVIE": "ouvert",
+        "PERTINENCE RETRAITE": "ouvert"
+      },
+      "checked_at": "2026-12-19T16:17:47"
+    },
+    "FR0000981458": {
+      "nom": "R-co OPAL Equilibre C EUR",
+      "statuts": {
+        "CRISTALLIANCE AVENIR": "ouvert",
+        "CRISTALLIANCE EVOLUPER": "ouvert",
+        "CRISTALLIANCE EVOLUVIE": "ouvert",
+        "PERTINENCE RETRAITE": "ouvert"
+      },
+      "checked_at": "2026-12-19T16:17:47"
+    },
+    "LU1988108350": {
+      "nom": "BDL Transitions Megatrends C",
+      "statuts": {
+        "CRISTALLIANCE AVENIR": "ouvert",
+        "CRISTALLIANCE EVOLUPER": "ouvert",
+        "CRISTALLIANCE EVOLUVIE": "ouvert",
+        "PERTINENCE RETRAITE": "ouvert"
+      },
+      "checked_at": "2026-12-19T16:17:47"
+    },
+    "LU1100076550": {
+      "nom": "Clartan Valeurs C",
+      "statuts": {
+        "CRISTALLIANCE AVENIR": "ouvert",
+        "CRISTALLIANCE EVOLUPER": "ouvert",
+        "CRISTALLIANCE EVOLUVIE": "ouvert",
+        "PERTINENCE RETRAITE": "ouvert"
+      },
+      "checked_at": "2026-12-19T16:17:47"
+    },
+    "LU0284394235": {
+      "nom": "DNCA Invest Eurose A EUR",
+      "statuts": {
+        "CRISTALLIANCE AVENIR": "ouvert",
+        "CRISTALLIANCE EVOLUPER": "ouvert",
+        "CRISTALLIANCE EVOLUVIE": "ouvert",
+        "PERTINENCE RETRAITE": "ouvert"
+      },
+      "checked_at": "2026-12-19T16:17:47"
+    },
+    "FR0010859769": {
+      "nom": "SICAV Echiquier World Equity Growth A",
+      "statuts": {
+        "CRISTALLIANCE AVENIR": "ouvert",
+        "CRISTALLIANCE EVOLUPER": "ouvert",
+        "CRISTALLIANCE EVOLUVIE": "ouvert",
+        "PERTINENCE RETRAITE": "ouvert"
+      },
+      "checked_at": "2026-12-19T16:17:47"
+    },
+    "FR0010135103": {
+      "nom": "Carmignac Patrimoine A EUR Acc",
+      "statuts": {
+        "CRISTALLIANCE AVENIR": "ouvert",
+        "CRISTALLIANCE EVOLUPER": "ouvert",
+        "CRISTALLIANCE EVOLUVIE": "ouvert",
+        "PERTINENCE RETRAITE": "ouvert"
+      },
+      "checked_at": "2026-12-19T16:17:47"
+    },
+    "FR001400RZ04": {
+      "nom": "EdR SICAV Global Resilience A EUR",
+      "statuts": {
+        "CRISTALLIANCE AVENIR": "ouvert",
+        "CRISTALLIANCE EVOLUPER": "ouvert",
+        "CRISTALLIANCE EVOLUVIE": "ouvert",
+        "PERTINENCE RETRAITE": "ouvert"
+      },
+      "checked_at": "2026-12-19T16:17:47"
+    },
+    "LU1819480192": {
+      "nom": "Echiquier Artificial Intelligence B",
+      "statuts": {
+        "CRISTALLIANCE AVENIR": "ouvert",
+        "CRISTALLIANCE EVOLUPER": "ouvert",
+        "CRISTALLIANCE EVOLUVIE": "ouvert",
+        "PERTINENCE RETRAITE": "ouvert"
+      },
+      "checked_at": "2026-12-19T16:17:47"
+    },
+    "LU0099574567": {
+      "nom": "Global Technology Fund A EUR Dist",
+      "statuts": {
+        "CRISTALLIANCE AVENIR": "ouvert",
+        "CRISTALLIANCE EVOLUPER": "ouvert",
+        "CRISTALLIANCE EVOLUVIE": "ouvert",
+        "PERTINENCE RETRAITE": "ouvert"
+      },
+      "checked_at": "2026-12-19T16:17:47"
+    },
+    "LU1279334210": {
+      "nom": "Pictet Robotics P EUR Acc",
+      "statuts": {
+        "CRISTALLIANCE AVENIR": "ouvert",
+        "CRISTALLIANCE EVOLUPER": "ouvert",
+        "CRISTALLIANCE EVOLUVIE": "ouvert",
+        "PERTINENCE RETRAITE": "ouvert"
+      },
+      "checked_at": "2026-12-19T16:17:47"
+    },
+    "LU2466448532": {
+      "nom": "Echiquier Space B",
+      "statuts": {
+        "CRISTALLIANCE AVENIR": "ouvert",
+        "CRISTALLIANCE EVOLUPER": "ouvert",
+        "CRISTALLIANCE EVOLUVIE": "ouvert",
+        "PERTINENCE RETRAITE": "ouvert"
+      },
+      "checked_at": "2026-12-19T16:17:47"
+    },
+    "LU1160356009": {
+      "nom": "EdR Fd Healthcare A EUR",
+      "statuts": {
+        "CRISTALLIANCE AVENIR": "ferme",
+        "CRISTALLIANCE EVOLUPER": "ouvert",
+        "CRISTALLIANCE EVOLUVIE": "ouvert",
+        "PERTINENCE RETRAITE": "ferme"
+      },
+      "checked_at": "2026-12-19T16:17:47"
+    },
+    "LU0190161025": {
+      "nom": "Pictet Biotech HP EUR Acc",
+      "statuts": {
+        "CRISTALLIANCE AVENIR": "ouvert",
+        "CRISTALLIANCE EVOLUPER": "ouvert",
+        "CRISTALLIANCE EVOLUVIE": "ouvert",
+        "PERTINENCE RETRAITE": "ouvert"
+      },
+      "checked_at": "2026-12-19T16:17:47"
+    },
+    "LU0880062913": {
+      "nom": "JPMF Global Healthcare A Acc EUR",
+      "statuts": {
+        "CRISTALLIANCE AVENIR": "ouvert",
+        "CRISTALLIANCE EVOLUPER": "ouvert",
+        "CRISTALLIANCE EVOLUVIE": "ouvert",
+        "PERTINENCE RETRAITE": "ouvert"
+      },
+      "checked_at": "2026-12-19T16:17:47"
+    },
+    "LU2254337392": {
+      "nom": "DNCA Invest Sustain Climate A EUR",
+      "statuts": {
+        "CRISTALLIANCE AVENIR": "ouvert",
+        "CRISTALLIANCE EVOLUPER": "ouvert",
+        "CRISTALLIANCE EVOLUVIE": "ouvert",
+        "PERTINENCE RETRAITE": "ouvert"
+      },
+      "checked_at": "2026-12-19T16:17:47"
+    },
+    "LU2257980289": {
+      "nom": "Mandarine Global Transition R",
+      "statuts": {
+        "CRISTALLIANCE AVENIR": "ouvert",
+        "CRISTALLIANCE EVOLUPER": "ouvert",
+        "CRISTALLIANCE EVOLUVIE": "ouvert",
+        "PERTINENCE RETRAITE": "ouvert"
+      },
+      "checked_at": "2026-12-19T16:17:47"
+    },
+    "LU0171289902": {
+      "nom": "BGF Sustainable Energy Fund A2 EUR",
+      "statuts": {
+        "CRISTALLIANCE AVENIR": "ouvert",
+        "CRISTALLIANCE EVOLUPER": "ouvert",
+        "CRISTALLIANCE EVOLUVIE": "ouvert",
+        "PERTINENCE RETRAITE": "ouvert"
+      },
+      "checked_at": "2026-12-19T16:17:47"
+    },
+    "LU1989769036": {
+      "nom": "CPR Invest Global Resources A EUR Acc",
+      "statuts": {
+        "CRISTALLIANCE AVENIR": "ouvert",
+        "CRISTALLIANCE EVOLUPER": "ouvert",
+        "CRISTALLIANCE EVOLUVIE": "ouvert",
+        "PERTINENCE RETRAITE": "ouvert"
+      },
+      "checked_at": "2026-12-19T16:17:47"
+    },
+    "LU0280435388": {
+      "nom": "Pictet Clean Energy Transition P EUR Acc",
+      "statuts": {
+        "CRISTALLIANCE AVENIR": "ouvert",
+        "CRISTALLIANCE EVOLUPER": "ouvert",
+        "CRISTALLIANCE EVOLUVIE": "ouvert",
+        "PERTINENCE RETRAITE": "ouvert"
+      },
+      "checked_at": "2026-12-19T16:17:47"
+    },
+    "FR0000292278": {
+      "nom": "Magellan C",
+      "statuts": {
+        "CRISTALLIANCE AVENIR": "ouvert",
+        "CRISTALLIANCE EVOLUPER": "ouvert",
+        "CRISTALLIANCE EVOLUVIE": "ouvert",
+        "PERTINENCE RETRAITE": "ouvert"
+      },
+      "checked_at": "2026-12-19T16:17:47"
+    },
+    "LU2051469034": {
+      "nom": "JPMF EmergM Sust Equity A Acc EUR",
+      "statuts": {
+        "CRISTALLIANCE AVENIR": "ouvert",
+        "CRISTALLIANCE EVOLUPER": "indisponible",
+        "CRISTALLIANCE EVOLUVIE": "indisponible",
+        "PERTINENCE RETRAITE": "ouvert"
+      },
+      "checked_at": "2026-12-19T16:17:47"
+    },
+    "FR0010149302": {
+      "nom": "Carmignac Emergents A EUR Acc",
+      "statuts": {
+        "CRISTALLIANCE AVENIR": "ouvert",
+        "CRISTALLIANCE EVOLUPER": "ouvert",
+        "CRISTALLIANCE EVOLUVIE": "ouvert",
+        "PERTINENCE RETRAITE": "ouvert"
+      },
+      "checked_at": "2026-12-19T16:17:47"
+    },
+    "FR0010380675": {
+      "nom": "Lazard Actions Emergentes RC EUR",
+      "statuts": {
+        "CRISTALLIANCE AVENIR": "ouvert",
+        "CRISTALLIANCE EVOLUPER": "ouvert",
+        "CRISTALLIANCE EVOLUVIE": "ouvert",
+        "PERTINENCE RETRAITE": "ouvert"
+      },
+      "checked_at": "2026-12-19T16:17:47"
+    },
+    "FR001400AUA7": {
+      "nom": "Ardian Access Solution A",
+      "statuts": {
+        "CRISTALLIANCE AVENIR": "ouvert",
+        "CRISTALLIANCE EVOLUPER": "indisponible",
+        "CRISTALLIANCE EVOLUVIE": "indisponible",
+        "PERTINENCE RETRAITE": "ouvert"
+      },
+      "checked_at": "2026-12-19T16:17:47"
+    },
+    "FR001400BCG0": {
+      "nom": "Eiffel Infrastructures Vertes C",
+      "statuts": {
+        "CRISTALLIANCE AVENIR": "ouvert",
+        "CRISTALLIANCE EVOLUPER": "indisponible",
+        "CRISTALLIANCE EVOLUVIE": "ouvert",
+        "PERTINENCE RETRAITE": "ouvert"
+      },
+      "checked_at": "2026-12-19T16:17:47"
+    },
+    "FR0013222353": {
+      "nom": "Isatis Capital Vie & Retraite",
+      "statuts": {
+        "CRISTALLIANCE AVENIR": "ouvert",
+        "CRISTALLIANCE EVOLUPER": "indisponible",
+        "CRISTALLIANCE EVOLUVIE": "indisponible",
+        "PERTINENCE RETRAITE": "ouvert"
+      },
+      "checked_at": "2026-12-19T16:17:47"
+    },
+    "FR001400DOC0": {
+      "nom": "FCPR Mirova Green Impact Private Eq B3",
+      "statuts": {
+        "CRISTALLIANCE AVENIR": "ferme",
+        "CRISTALLIANCE EVOLUPER": "indisponible",
+        "CRISTALLIANCE EVOLUVIE": "indisponible",
+        "PERTINENCE RETRAITE": "ferme"
+      },
+      "checked_at": "2026-12-19T16:17:47"
+    }
+  }
+}

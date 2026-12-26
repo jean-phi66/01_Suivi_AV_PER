@@ -9,7 +9,7 @@ SIMPLIFIED_CATEGORIES = [
     "Actions",
     "Allocation flexible",
     "Immobilier",
-    "Long-Short",
+    "Performance absolue",
     "Private Equity",
     "Produit structuré",
 ]
@@ -29,16 +29,36 @@ def normalize_text(value):
 def suggest_simplified_category(quantalys_category):
     normalized = normalize_text(quantalys_category)
 
-    if "capital risque" in normalized or "private equity" in normalized:
+    if any(token in normalized for token in ["capital risque", "private equity", "fcpr", "fpci", "fcpi"]):
         return "Private Equity"
     if "opci" in normalized:
         return "Immobilier"
-    if "tresorerie reguliere" in normalized:
+    if any(
+        token in normalized
+        for token in [
+            "tresorerie reguliere",
+            "fonds euro",
+            "fonds en euro",
+            "support euro",
+            "support en euro",
+            "actif general",
+        ]
+    ):
         return "Fonds euros"
-    if any(token in normalized for token in ["euro", "garanti"]):
-        return "Fonds euros"
-    if any(token in normalized for token in ["long short", "long/short", "market neutral", "absolute return"]):
-        return "Long-Short"
+    if any(
+        token in normalized
+        for token in [
+            "long short",
+            "long/short",
+            "market neutral",
+            "absolute return",
+            "performance absolue",
+            "perf absolue",
+            "abs return",
+            "abs alpha",
+        ]
+    ):
+        return "Performance absolue"
     if any(token in normalized for token in ["structur", "autocall", "phoenix", "certificat"]):
         return "Produit structuré"
     if any(token in normalized for token in ["immo", "scpi", "sci", "real estate"]):
@@ -49,6 +69,8 @@ def suggest_simplified_category(quantalys_category):
         return "Actions"
     if any(token in normalized for token in ["alloc", "flex", "mixte", "diversif", "multi asset", "patrimoine"]):
         return "Allocation flexible"
+    if any(token in normalized for token in ["euro", "garanti"]):
+        return "Fonds euros"
 
     return "Allocation flexible"
 

@@ -24,11 +24,26 @@ _reporting_helpers = importlib.reload(_reporting_helpers)
 import pptx_report_generator as _pptx_report_generator
 _pptx_report_generator = importlib.reload(_pptx_report_generator)
 
+import report_generator as _report_generator
+_report_generator = importlib.reload(_report_generator)
+
 build_batch_pptx_targets = _pptx_report_generator.build_batch_pptx_targets
 build_contract_pptx_context = _pptx_report_generator.build_contract_pptx_context
 generate_batch_contract_pptx = _pptx_report_generator.generate_batch_contract_pptx
 generate_contract_pptx = _pptx_report_generator.generate_contract_pptx
 sanitize_pptx_filename = _pptx_report_generator.sanitize_pptx_filename
+generate_contract_pdf_from_context = _report_generator.generate_contract_pdf_from_context
+
+EXPORT_FORMAT_OPTIONS = ["PowerPoint (.pptx)", "Rapport PDF (.pdf)", "PowerPoint + PDF"]
+REPORT_LAYOUT_VERSION = "2026-12-24_v9_pdf_a4_portrait_report"
+
+
+def _format_code(label: str) -> str:
+    if label == "Rapport PDF (.pdf)":
+        return "pdf"
+    if label == "PowerPoint + PDF":
+        return "both"
+    return "pptx"
 load_latest_fund_perf_file = _reporting_helpers.load_latest_fund_perf_file
 prepare_portfolio_lines_table = _reporting_helpers.prepare_portfolio_lines_table
 suravenir_details_signature = _reporting_helpers.suravenir_details_signature
@@ -91,9 +106,9 @@ def _render_fund_dates_and_overlays(df_perfs: pd.DataFrame, key_suffix: str):
     return date_debut, date_fin, show_versements, show_arbitrages
 
 
-st.title("Bilan de contrat PowerPoint")
+st.title("Bilan de contrat (PowerPoint / PDF)")
 st.caption(
-    "Exportez une présentation PowerPoint complète pour un contrat ou pour l'ensemble des contrats de plusieurs clients."
+    "Exportez un bilan complet en PowerPoint (.pptx) et/ou en rapport PDF (.pdf) pour un contrat ou en lot pour plusieurs clients."
 )
 
 df_contrats = ss.get("df_contrats", pd.DataFrame())
@@ -180,30 +195,35 @@ if export_mode == "Contrat unique":
     valorisation = float(df_contrat_selected["Valorisation"].iloc[0]) if "Valorisation" in df_contrat_selected.columns else 0.0
     is_per = "PER" in enveloppe.upper()
 
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Enveloppe", enveloppe)
-    m2.metric("Partenaire", partenaire)
-    m3.metric("Valorisation", f"{valorisation:,.0f} €".replace(",", " "))
-    m4.metric("Avantage fiscal PER", "IR 30 % inclus" if is_per else "Non applicable")
+    with st.container(border=True):
+        m1, m2, m3, m4 = st.columns([1.4, 1.0, 0.9, 1.0])
+        m1.caption("Enveloppe")
+        m1.markdown(f"**{enveloppe}**")
+        m2.caption("Partenaire")
+        m2.markdown(f"**{partenaire}**")
+        m3.caption("Valorisation")
+        m3.markdown(f"**{valorisation:,.0f} €**".replace(",", " "))
+        m4.caption("Avantage fiscal PER")
+        m4.markdown(f"**{'IR 30 % inclus' if is_per else 'Non applicable'}**")
 
     tri_analysis = tri_contracts_map.get(str(selected_contrat))
 
-    st.subheader("Paramètres du bilan PowerPoint")
+    st.subheader("Paramètres du bilan")
 
-    default_source_idx = 1 if tri_analysis is not None else 0
+    default_source_idx = 0 if tri_analysis is not None else 1
     preferred_source = st.radio(
         "Source des versements",
-        options=["CSV contrats", "Releve d'operations TRI"],
+        options=["Relevés d'opérations", "CSV contrats"],
         index=default_source_idx,
         horizontal=True,
-        key=f"pptx_source_{selected_contrat}",
-        help="Si aucun relevé d'opérations TRI n'est apparié à ce contrat, le calcul utilise automatiquement les données CSV.",
+        key=f"pptx_source_v2_{selected_contrat}",
+        help="Si aucun relevé d'opérations n'est apparié à ce contrat, le calcul utilise automatiquement les données CSV.",
     )
 
     if tri_analysis is not None:
-        st.caption("Relevé d'opérations TRI apparié : les versements et arbitrages seront affichés sur les graphiques.")
+        st.caption("Relevé d'opérations apparié : les versements et arbitrages seront affichés sur les graphiques.")
     else:
-        st.caption("Aucun relevé d'opérations TRI apparié à ce contrat (les versements/arbitrages détaillés ne seront pas superposés).")
+        st.caption("Aucun relevé d'opérations apparié à ce contrat (les versements/arbitrages détaillés ne seront pas superposés).")
 
     date_debut, date_fin, show_versements, show_arbitrages = _render_fund_dates_and_overlays(
         df_perfs, key_suffix=str(selected_contrat)
@@ -285,7 +305,8 @@ if export_mode == "Contrat unique":
     back_cover_num = curr_n
 
     st.info(
-        f"Le document contiendra **{total_slides} slides** (version standard par défaut) : "
+        f"Le **PowerPoint** contiendra **{total_slides} slides** (et le **rapport PDF** reprendra l'ensemble "
+        f"de ces rubriques au format **A4 portrait avec sections**) : "
         f"1) Page de garde ({'PER' if ctx['is_per'] else 'Assurance-vie'}), "
         f"2) Composition du portefeuille (donuts), "
         f"3) Détail des lignes du portefeuille, "
@@ -301,56 +322,6 @@ if export_mode == "Contrat unique":
         f"{wf_a_num}) Annexe : Waterfall allocation, "
         f"{back_cover_num}) 4ème de couverture (Clôture)."
     )
-
-    PPTX_LAYOUT_VERSION = "2026-12-07_v7_pdf_parser_fix"
-    state_signature = (
-        PPTX_LAYOUT_VERSION,
-        str(selected_client),
-        str(selected_contrat),
-        preferred_source,
-        str(date_debut),
-        str(date_fin),
-        show_versements,
-        show_arbitrages,
-        suravenir_details_signature(),
-        pdf_dir_signature(),
-    )
-
-    if st.button("Générer le bilan PowerPoint (.pptx)", type="primary", key="btn_generate_pptx"):
-        with st.spinner("Génération des graphiques et assemblage du PowerPoint en cours..."):
-            pptx_bytes = generate_contract_pptx(
-                client_name=selected_client,
-                contrat_num=selected_contrat,
-                df_contrat_sel=df_contrat_selected,
-                fig_typologie_simplifiee=ctx["fig_typologie_simplifiee"],
-                fig_supports=ctx["fig_supports"],
-                fig_waterfall_contract=ctx["fig_waterfall_contract"],
-                fig_waterfall_allocation=ctx["fig_waterfall_allocation"],
-                fig_all_funds=ctx["fig_all_funds"],
-                figures_by_class=ctx["figures_by_class"],
-                fig_evol=ctx["fig_evol"],
-                fig_projection_8ans=ctx.get("fig_projection_8ans"),
-                fig_projection_2ans=ctx.get("fig_projection_2ans"),
-                figures_by_class_2ans=ctx.get("figures_by_class_2ans"),
-                df_allocations_client=ctx.get("df_allocations_client"),
-                kpis=ctx["kpis"],
-                is_per=ctx["is_per"],
-                tri_analysis=ctx["tri_analysis"],
-                suravenir_details=ctx.get("suravenir_details"),
-            )
-            ss["pptx_generated_bytes"] = pptx_bytes
-            ss["pptx_generated_signature"] = state_signature
-        st.success("Bilan PowerPoint généré avec succès !")
-
-    if ss.get("pptx_generated_signature") == state_signature and ss.get("pptx_generated_bytes"):
-        file_name = f"{sanitize_pptx_filename(selected_client, 'client')} - {sanitize_pptx_filename(selected_contrat)} - Bilan.pptx"
-        st.download_button(
-            label="Télécharger le bilan PowerPoint (.pptx)",
-            data=ss["pptx_generated_bytes"],
-            file_name=file_name,
-            mime="application/vnd.openxmlformats-officedocument.presentationml.presentation",
-            key="download_bilan_pptx",
-        )
 
     with st.expander("Aperçu des graphiques et tableaux du bilan", expanded=False):
         tab_names = [
@@ -466,14 +437,14 @@ if export_mode == "Contrat unique":
                 if df_v is not None and not df_v.empty:
                     st.dataframe(df_v, use_container_width=True, hide_index=True)
                 else:
-                    st.info("Aucun versement extrait du relevé TRI.")
+                    st.info("Aucun versement extrait du relevé d'opérations.")
             with c_a:
                 st.markdown(f"**Arbitrages ({ops_meta.get('a_count', 0)})**")
                 df_a = ctx.get("df_arbitrages")
                 if df_a is not None and not df_a.empty:
                     st.dataframe(df_a, use_container_width=True, hide_index=True)
                 else:
-                    st.info("Aucun arbitrage extrait du relevé TRI.")
+                    st.info("Aucun arbitrage extrait du relevé d'opérations.")
             if ops_meta.get("assumption_note"):
                 st.caption(ops_meta["assumption_note"])
         with t9:
@@ -505,8 +476,115 @@ if export_mode == "Contrat unique":
                 "Les performances passées ne préjugent pas des performances futures. Risque de perte en capital sur les UC."
             )
 
+    st.divider()
+    st.subheader("Export du bilan")
+    export_format = st.radio(
+        "Format d'export",
+        options=EXPORT_FORMAT_OPTIONS,
+        index=0,
+        horizontal=True,
+        key=f"report_export_fmt_single_{selected_contrat}",
+    )
+    fmt_code = _format_code(export_format)
+    state_signature = (
+        REPORT_LAYOUT_VERSION,
+        fmt_code,
+        str(selected_client),
+        str(selected_contrat),
+        preferred_source,
+        str(date_debut),
+        str(date_fin),
+        show_versements,
+        show_arbitrages,
+        suravenir_details_signature(),
+        pdf_dir_signature(),
+    )
+
+    if fmt_code == "pptx":
+        gen_btn_label = "Générer le bilan PowerPoint (.pptx)"
+        spinner_msg = "Génération des graphiques et assemblage du PowerPoint en cours..."
+        success_msg = "Bilan PowerPoint généré avec succès !"
+    elif fmt_code == "pdf":
+        gen_btn_label = "Générer le rapport PDF (.pdf)"
+        spinner_msg = "Génération des graphiques et assemblage du rapport PDF en cours..."
+        success_msg = "Rapport PDF généré avec succès !"
+    else:
+        gen_btn_label = "Générer les bilans (PowerPoint + PDF)"
+        spinner_msg = "Génération du PowerPoint et du rapport PDF en cours..."
+        success_msg = "Bilan PowerPoint et rapport PDF générés avec succès !"
+
+    if st.button(gen_btn_label, type="primary", key="btn_generate_bilan_single"):
+        with st.spinner(spinner_msg):
+            generated: dict[str, bytes | None] = {"pptx": None, "pdf": None}
+            if fmt_code in ("pptx", "both"):
+                generated["pptx"] = generate_contract_pptx(
+                    client_name=selected_client,
+                    contrat_num=selected_contrat,
+                    df_contrat_sel=df_contrat_selected,
+                    fig_typologie_simplifiee=ctx["fig_typologie_simplifiee"],
+                    fig_supports=ctx["fig_supports"],
+                    fig_waterfall_contract=ctx["fig_waterfall_contract"],
+                    fig_waterfall_allocation=ctx["fig_waterfall_allocation"],
+                    fig_all_funds=ctx["fig_all_funds"],
+                    figures_by_class=ctx["figures_by_class"],
+                    fig_evol=ctx["fig_evol"],
+                    fig_projection_8ans=ctx.get("fig_projection_8ans"),
+                    fig_projection_2ans=ctx.get("fig_projection_2ans"),
+                    figures_by_class_2ans=ctx.get("figures_by_class_2ans"),
+                    df_allocations_client=ctx.get("df_allocations_client"),
+                    kpis=ctx["kpis"],
+                    is_per=ctx["is_per"],
+                    tri_analysis=ctx["tri_analysis"],
+                    suravenir_details=ctx.get("suravenir_details"),
+                )
+            if fmt_code in ("pdf", "both"):
+                generated["pdf"] = generate_contract_pdf_from_context(ctx, df_contrat_selected)
+            ss["bilan_single_generated"] = generated
+            ss["bilan_single_signature"] = state_signature
+        st.success(success_msg)
+
+    single_res = ss.get("bilan_single_generated")
+    if ss.get("bilan_single_signature") == state_signature and isinstance(single_res, dict):
+        base_stem = f"{sanitize_pptx_filename(selected_client, 'client')} - {sanitize_pptx_filename(selected_contrat)} - Bilan"
+        pptx_data = single_res.get("pptx")
+        pdf_data = single_res.get("pdf")
+        if pptx_data and pdf_data:
+            dl_col1, dl_col2 = st.columns(2)
+            with dl_col1:
+                st.download_button(
+                    label="Télécharger le bilan PowerPoint (.pptx)",
+                    data=pptx_data,
+                    file_name=f"{base_stem}.pptx",
+                    mime="application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                    key="download_bilan_pptx",
+                )
+            with dl_col2:
+                st.download_button(
+                    label="Télécharger le rapport PDF (.pdf)",
+                    data=pdf_data,
+                    file_name=f"{base_stem}.pdf",
+                    mime="application/pdf",
+                    key="download_bilan_pdf",
+                )
+        elif pptx_data:
+            st.download_button(
+                label="Télécharger le bilan PowerPoint (.pptx)",
+                data=pptx_data,
+                file_name=f"{base_stem}.pptx",
+                mime="application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                key="download_bilan_pptx",
+            )
+        elif pdf_data:
+            st.download_button(
+                label="Télécharger le rapport PDF (.pdf)",
+                data=pdf_data,
+                file_name=f"{base_stem}.pdf",
+                mime="application/pdf",
+                key="download_bilan_pdf",
+            )
+
 else:
-    # --- Mode 2 : Multi-clients (un PPTX par contrat de chaque client sélectionné) ---
+    # --- Mode 2 : Multi-clients (un bilan par contrat de chaque client sélectionné) ---
     select_all_clients = st.checkbox(
         "Sélectionner tous les titulaires",
         value=False,
@@ -521,7 +599,7 @@ else:
         clients_options
         if select_all_clients
         else st.multiselect(
-            "Titulaire(s) à inclure (un PowerPoint généré par contrat)",
+            "Titulaire(s) à inclure (un bilan généré par contrat)",
             options=clients_options,
             default=default_multi_clients,
             key="pptx_multi_clients_select",
@@ -531,18 +609,23 @@ else:
     targets = build_batch_pptx_targets(selected_clients, df_contrats)
 
     if not selected_clients or not targets:
-        st.info("Sélectionnez au moins un titulaire pour préparer la génération multi-PowerPoint.")
+        st.info("Sélectionnez au moins un titulaire pour préparer la génération en lot.")
         st.stop()
 
     per_count = sum(1 for t in targets if t["is_per"])
     av_count = len(targets) - per_count
     tri_matched_count = sum(1 for t in targets if t["contrat_num"] in tri_contracts_map)
 
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Clients sélectionnés", len(selected_clients))
-    c2.metric("PowerPoint à générer", len(targets))
-    c3.metric("PER / Assurance-vie", f"{per_count} / {av_count}")
-    c4.metric("Relevés TRI appariés", f"{tri_matched_count} / {len(targets)}")
+    with st.container(border=True):
+        c1, c2, c3, c4 = st.columns(4)
+        c1.caption("Clients sélectionnés")
+        c1.markdown(f"**{len(selected_clients)}**")
+        c2.caption("Contrats à générer")
+        c2.markdown(f"**{len(targets)}**")
+        c3.caption("PER / Assurance-vie")
+        c3.markdown(f"**{per_count} / {av_count}**")
+        c4.caption("Relevés d'opérations appariés")
+        c4.markdown(f"**{tri_matched_count} / {len(targets)}**")
 
     preview_rows = [
         {
@@ -552,22 +635,22 @@ else:
             "Enveloppe": t["enveloppe"],
             "Partenaire": t["partenaire"],
             "Valorisation (€)": round(t["valorisation"], 0),
-            "Relevé TRI": "Oui" if t["contrat_num"] in tri_contracts_map else "Non",
-            "Fichier généré": f"{sanitize_pptx_filename(t['client_name'], 'client')} - {sanitize_pptx_filename(t['contrat_num'])} - Bilan.pptx",
+            "Relevé d'opérations": "Oui" if t["contrat_num"] in tri_contracts_map else "Non",
+            "Nom de fichier (base)": f"{sanitize_pptx_filename(t['client_name'], 'client')} - {sanitize_pptx_filename(t['contrat_num'])} - Bilan",
         }
         for t in targets
     ]
     with st.expander(f"Contrats inclus dans la génération ({len(targets)})", expanded=True):
         st.dataframe(pd.DataFrame(preview_rows), use_container_width=True, hide_index=True)
 
-    st.subheader("Paramètres communs des bilans PowerPoint")
+    st.subheader("Paramètres communs des bilans")
     preferred_source_batch = st.radio(
         "Source des versements",
-        options=["Releve d'operations TRI", "CSV contrats"],
+        options=["Relevés d'opérations", "CSV contrats"],
         index=0,
         horizontal=True,
-        key="pptx_batch_source",
-        help="Repli automatique sur les données CSV si un contrat n'a pas de relevé TRI apparié.",
+        key="pptx_batch_source_v2",
+        help="Repli automatique sur les données CSV si un contrat n'a pas de relevé d'opérations apparié.",
     )
     date_debut_batch, date_fin_batch, show_versements_batch, show_arbitrages_batch = _render_fund_dates_and_overlays(
         df_perfs, key_suffix="batch"
@@ -578,9 +661,20 @@ else:
         key="pptx_batch_group_folders",
     )
 
-    PPTX_LAYOUT_VERSION = "2026-12-07_v7_pdf_parser_fix"
+    st.divider()
+    st.subheader("Export en lot")
+    export_format_batch = st.radio(
+        "Format d'export",
+        options=EXPORT_FORMAT_OPTIONS,
+        index=0,
+        horizontal=True,
+        key="report_export_fmt_batch",
+    )
+    fmt_code_batch = _format_code(export_format_batch)
+
     batch_signature = (
-        PPTX_LAYOUT_VERSION,
+        REPORT_LAYOUT_VERSION,
+        fmt_code_batch,
         tuple(selected_clients),
         preferred_source_batch,
         str(date_debut_batch),
@@ -592,11 +686,17 @@ else:
         pdf_dir_signature(),
     )
 
-    if st.button(
-        f"Générer les {len(targets)} bilan(s) PowerPoint (.pptx)",
-        type="primary",
-        key="btn_generate_batch_pptx",
-    ):
+    if fmt_code_batch == "pptx":
+        batch_btn_label = f"Générer les {len(targets)} bilan(s) PowerPoint (.pptx)"
+        zip_prefix = "Bilans_PowerPoint"
+    elif fmt_code_batch == "pdf":
+        batch_btn_label = f"Générer les {len(targets)} rapport(s) PDF (.pdf)"
+        zip_prefix = "Bilans_PDF"
+    else:
+        batch_btn_label = f"Générer les {len(targets)} bilan(s) (PowerPoint + PDF)"
+        zip_prefix = "Bilans_PPTX_PDF"
+
+    if st.button(batch_btn_label, type="primary", key="btn_generate_batch_reports"):
         progress_bar = st.progress(0.0)
         status_placeholder = st.empty()
 
@@ -620,20 +720,21 @@ else:
             auto_extract_tri=False,
             group_by_client_folder=group_by_client_folder,
             progress_callback=_on_progress,
+            output_format=fmt_code_batch,
         )
         progress_bar.progress(1.0)
         status_placeholder.text("Génération terminée !")
-        ss["pptx_batch_result"] = result
-        ss["pptx_batch_signature"] = batch_signature
+        ss["bilan_batch_result"] = result
+        ss["bilan_batch_signature"] = batch_signature
 
-    batch_result = ss.get("pptx_batch_result")
-    if ss.get("pptx_batch_signature") == batch_signature and batch_result:
+    batch_result = ss.get("bilan_batch_result")
+    if ss.get("bilan_batch_signature") == batch_signature and batch_result:
         items = batch_result.get("items") or []
         errors = batch_result.get("errors") or []
         zip_bytes = batch_result.get("zip_bytes")
 
         if items:
-            st.success(f"{len(items)} bilan(s) PowerPoint généré(s) avec succès.")
+            st.success(f"{len(items)} fichier(s) généré(s) avec succès.")
         if errors:
             for err in errors:
                 st.error(f"{err['client_name']} — {err['contrat_num']} : {err['error']}")
@@ -643,18 +744,19 @@ else:
             st.download_button(
                 label=f"Télécharger tous les bilans (.zip — {len(items)} fichier(s))",
                 data=zip_bytes,
-                file_name=f"Bilans_PowerPoint_{ts}.zip",
+                file_name=f"{zip_prefix}_{ts}.zip",
                 mime="application/zip",
-                key="download_batch_pptx_zip",
+                key="download_batch_reports_zip",
             )
 
         if items:
-            with st.expander("Télécharger chaque bilan individuellement (.pptx)", expanded=False):
+            with st.expander("Télécharger chaque fichier individuellement", expanded=False):
                 for idx, item in enumerate(items):
+                    unit_label = "pages" if item.get("format") == "pdf" else "slides"
                     st.download_button(
-                        label=f"{item['file_name']} ({item['slides_count']} slides)",
+                        label=f"{item['file_name']} ({item['slides_count']} {unit_label})",
                         data=item["data"],
                         file_name=item["file_name"],
-                        mime="application/vnd.openxmlformats-officedocument.presentationml.presentation",
-                        key=f"download_batch_pptx_item_{idx}_{item['contrat_num']}",
+                        mime=item.get("mime", "application/octet-stream"),
+                        key=f"download_batch_report_item_{idx}_{item.get('format', 'pptx')}_{item['contrat_num']}",
                     )

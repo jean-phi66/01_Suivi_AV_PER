@@ -5,13 +5,13 @@
     "Action Petite & Moyenne Capitalisation": "Actions",
     "Actions": "Actions",
     "Allocation d'actifs": "Allocation flexible",
-    "Alt - Long/Short Actions": "Long-Short",
+    "Alt - Long/Short Actions": "Performance absolue",
     "Autres": "Allocation flexible",
     "Capital Risque": "Private Equity",
     "Diversifié -Profil Prudent": "Allocation flexible",
     "Diversifié Flexible": "Allocation flexible",
     "Diversifié Profil Equilibre": "Allocation flexible",
-    "FCPR": "Allocation flexible",
+    "FCPR": "Private Equity",
     "Fonds en Euros": "Fonds euros",
     "Immobilier": "Immobilier",
     "Monétaire": "Obligataire",
@@ -22,7 +22,7 @@
     "Obligations Flexibles": "Obligataire",
     "Obligations Haut Rendement": "Obligataire",
     "Obligations à Echéance": "Obligataire",
-    "Performance absolue": "Allocation flexible",
+    "Performance absolue": "Performance absolue",
     "Produits Structurés": "Produit structuré",
     "SCI": "Immobilier",
     "Support en euro": "Fonds euros",
@@ -53,6 +53,26 @@
     {
       "Mot-clé support": "Miriad",
       "Catégorie simplifiée": "Private Equity"
+    },
+    {
+      "Mot-clé support": "BDL Convictions",
+      "Catégorie simplifiée": "Actions"
+    },
+    {
+      "Mot-clé support": "BDL Transition",
+      "Catégorie simplifiée": "Actions"
+    },
+    {
+      "Mot-clé support": "Clartan Valeurs",
+      "Catégorie simplifiée": "Actions"
+    },
+    {
+      "Mot-clé support": "Echiquier World Equity Growth",
+      "Catégorie simplifiée": "Actions"
+    },
+    {
+      "Mot-clé support": "Global Resilience",
+      "Catégorie simplifiée": "Actions"
     }
   ]
 }

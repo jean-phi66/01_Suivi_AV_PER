@@ -69,6 +69,8 @@ def _check_config_and_data() -> None:
         for expected_json in (
             config.CONTRACT_FILTERS_FILE,
             config.FONDS_CATALOGUE_FILE,
+            config.FONDS_ELIGIBILITE_CONTRATS_FILE,
+            config.LISTES_FONDS_TYPES_FILE,
             config.MANDATAIRE_FILE,
             config.TYPAGE_FONDS_FILE,
         ):

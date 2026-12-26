@@ -2218,7 +2218,7 @@ def generate_batch_contract_pptx(
     df_allocations_all: pd.DataFrame,
     df_contrat_agg: pd.DataFrame | None = None,
     tri_contracts_map: dict[str, dict] | None = None,
-    preferred_source: str = "Releve d'operations TRI",
+    preferred_source: str = "Relevés d'opérations",
     date_debut=None,
     date_fin=None,
     show_versements: bool = True,
@@ -2227,8 +2227,13 @@ def generate_batch_contract_pptx(
     auto_extract_tri: bool = True,
     group_by_client_folder: bool = False,
     progress_callback: Callable[[int, int, dict[str, Any]], None] | None = None,
+    output_format: str = "pptx",
 ) -> dict[str, Any]:
-    """Génère un .pptx par contrat pour chaque client sélectionné et assemble une archive ZIP."""
+    """Génère un .pptx et/ou .pdf par contrat pour chaque client sélectionné et assemble une archive ZIP."""
+    fmt = str(output_format or "pptx").strip().lower()
+    if fmt not in ("pptx", "pdf", "both"):
+        raise ValueError(f"Format de sortie non supporté : {output_format!r} (attendu : 'pptx', 'pdf' ou 'both').")
+
     targets = build_batch_pptx_targets(selected_clients, df_contrats_all)
     if not targets:
         return {"items": [], "zip_bytes": None, "errors": []}
@@ -2314,49 +2319,75 @@ def generate_batch_contract_pptx(
                 suravenir_details=surav_det,
             )
 
-            pptx_bytes = generate_contract_pptx(
-                client_name=client_name,
-                contrat_num=contrat_num,
-                df_contrat_sel=df_contrat_sel,
-                fig_typologie_simplifiee=ctx["fig_typologie_simplifiee"],
-                fig_supports=ctx["fig_supports"],
-                fig_waterfall_contract=ctx["fig_waterfall_contract"],
-                fig_waterfall_allocation=ctx["fig_waterfall_allocation"],
-                fig_all_funds=ctx["fig_all_funds"],
-                figures_by_class=ctx["figures_by_class"],
-                fig_evol=ctx["fig_evol"],
-                fig_projection_8ans=ctx.get("fig_projection_8ans"),
-                fig_projection_2ans=ctx.get("fig_projection_2ans"),
-                figures_by_class_2ans=ctx.get("figures_by_class_2ans"),
-                df_allocations_client=ctx.get("df_allocations_client"),
-                kpis=ctx["kpis"],
-                is_per=ctx["is_per"],
-                tri_analysis=ctx["tri_analysis"],
-                auto_extract_tri=False,
-                suravenir_details=ctx.get("suravenir_details"),
-            )
-
             safe_client = sanitize_pptx_filename(client_name, "client")
             safe_contrat = sanitize_pptx_filename(contrat_num, "contrat")
-            base_name = f"{safe_client} - {safe_contrat} - Bilan.pptx"
-            unique_file_name = _deduplicate_archive_path(base_name, used_file_names)
-            raw_archive_path = f"{safe_client}/{unique_file_name}" if group_by_client_folder else unique_file_name
-            archive_path = _deduplicate_archive_path(raw_archive_path, used_zip_paths)
-
             has_proj = (1 if ctx.get("fig_projection_8ans") else 0) + (1 if ctx.get("fig_projection_2ans") else 0)
             cls_len = len(ctx["figures_by_class"]) + len(ctx.get("figures_by_class_2ans") or [])
-            items.append(
-                {
-                    "client_name": client_name,
-                    "contrat_num": contrat_num,
-                    "enveloppe": target["enveloppe"],
-                    "is_per": ctx["is_per"],
-                    "slides_count": 10 + cls_len + has_proj,
-                    "file_name": unique_file_name,
-                    "archive_path": archive_path,
-                    "data": pptx_bytes,
-                }
-            )
+            pages_count = 10 + cls_len + has_proj
+
+            if fmt in ("pptx", "both"):
+                pptx_bytes = generate_contract_pptx(
+                    client_name=client_name,
+                    contrat_num=contrat_num,
+                    df_contrat_sel=df_contrat_sel,
+                    fig_typologie_simplifiee=ctx["fig_typologie_simplifiee"],
+                    fig_supports=ctx["fig_supports"],
+                    fig_waterfall_contract=ctx["fig_waterfall_contract"],
+                    fig_waterfall_allocation=ctx["fig_waterfall_allocation"],
+                    fig_all_funds=ctx["fig_all_funds"],
+                    figures_by_class=ctx["figures_by_class"],
+                    fig_evol=ctx["fig_evol"],
+                    fig_projection_8ans=ctx.get("fig_projection_8ans"),
+                    fig_projection_2ans=ctx.get("fig_projection_2ans"),
+                    figures_by_class_2ans=ctx.get("figures_by_class_2ans"),
+                    df_allocations_client=ctx.get("df_allocations_client"),
+                    kpis=ctx["kpis"],
+                    is_per=ctx["is_per"],
+                    tri_analysis=ctx["tri_analysis"],
+                    auto_extract_tri=False,
+                    suravenir_details=ctx.get("suravenir_details"),
+                )
+                base_name = f"{safe_client} - {safe_contrat} - Bilan.pptx"
+                unique_file_name = _deduplicate_archive_path(base_name, used_file_names)
+                raw_archive_path = f"{safe_client}/{unique_file_name}" if group_by_client_folder else unique_file_name
+                archive_path = _deduplicate_archive_path(raw_archive_path, used_zip_paths)
+                items.append(
+                    {
+                        "client_name": client_name,
+                        "contrat_num": contrat_num,
+                        "enveloppe": target["enveloppe"],
+                        "is_per": ctx["is_per"],
+                        "format": "pptx",
+                        "mime": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                        "slides_count": pages_count,
+                        "file_name": unique_file_name,
+                        "archive_path": archive_path,
+                        "data": pptx_bytes,
+                    }
+                )
+
+            if fmt in ("pdf", "both"):
+                from report_generator import count_pdf_pages, generate_contract_pdf_from_context
+
+                pdf_bytes = generate_contract_pdf_from_context(ctx, df_contrat_sel)
+                base_pdf_name = f"{safe_client} - {safe_contrat} - Bilan.pdf"
+                unique_pdf_name = _deduplicate_archive_path(base_pdf_name, used_file_names)
+                raw_pdf_archive_path = f"{safe_client}/{unique_pdf_name}" if group_by_client_folder else unique_pdf_name
+                pdf_archive_path = _deduplicate_archive_path(raw_pdf_archive_path, used_zip_paths)
+                items.append(
+                    {
+                        "client_name": client_name,
+                        "contrat_num": contrat_num,
+                        "enveloppe": target["enveloppe"],
+                        "is_per": ctx["is_per"],
+                        "format": "pdf",
+                        "mime": "application/pdf",
+                        "slides_count": count_pdf_pages(pdf_bytes) or pages_count,
+                        "file_name": unique_pdf_name,
+                        "archive_path": pdf_archive_path,
+                        "data": pdf_bytes,
+                    }
+                )
         except Exception as exc:
             errors.append(
                 {

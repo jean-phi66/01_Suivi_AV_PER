@@ -11,6 +11,7 @@ import plotly.graph_objects as go
 import plotly.express as px
 from tri_integration import load_tri_analyses, pdf_dir_signature, match_tri_analyses_to_contracts, build_contract_tri_history
 from reporting_helpers import (
+    SOURCE_RELEVES_LABEL,
     build_contract_and_class_fund_figures,
     build_evolution_figure,
     build_kpi_overrides,
@@ -19,6 +20,7 @@ from reporting_helpers import (
     extract_suravenir_adjustments,
     get_suravenir_details_for_contract,
     is_euro_fund_row,
+    is_releve_source,
     load_latest_fund_perf_file,
     resolve_payment_source,
 )
@@ -57,7 +59,7 @@ df_contrat_agg = ss['df_contrat_agg']
 st.title("Analyse de la performance")
 
 # Valeurs par defaut reutilisees dans toute la page.
-source_versements = "CSV contrats"
+source_versements = SOURCE_RELEVES_LABEL
 montant_versements_bruts = None
 montant_versements_nets = None
 gross_total = None
@@ -110,7 +112,7 @@ if not df_contrat_selected.empty:
             st.info(
                 (
                     "Versements nets cohérents (écart ≤ 1 €). Le CSV Proxeema ne remonte pas les frais d'entrée "
-                    f"({ecart_brut:,.0f} €) : la source « Releve d'operations TRI » restitue les versements bruts et frais réels."
+                    f"({ecart_brut:,.0f} €) : la source « {SOURCE_RELEVES_LABEL} » restitue les versements bruts et frais réels."
                 ).replace(",", " ")
             )
         elif ecart_detecte:
@@ -124,11 +126,11 @@ if not df_contrat_selected.empty:
             st.caption("Versements CSV et releves d'operations coherents (ecart <= 1 EUR).")
 
         source_versements = st.radio(
-            "Source des versements a considerer pour la page",
-            options=["CSV contrats", "Releve d'operations TRI"],
-            index=1 if csv_missing_entry_fees else 0,
+            "Source des versements à considérer pour la page",
+            options=[SOURCE_RELEVES_LABEL, "CSV contrats"],
+            index=0,
             horizontal=True,
-            key=f"source_versements_{contrat}",
+            key=f"source_versements_v2_{contrat}",
         )
 
     source_context = resolve_payment_source(
@@ -256,7 +258,7 @@ df_contrats_upd.rename(
 
 # Propager la source choisie au waterfall contrat.
 if (
-    source_versements == "Releve d'operations TRI"
+    is_releve_source(source_versements)
     and gross_total is not None
     and net_total is not None
     and not pd.isna(gross_total)

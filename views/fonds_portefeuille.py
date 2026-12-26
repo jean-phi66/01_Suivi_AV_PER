@@ -19,7 +19,7 @@ SIMPLIFIED_TYPE_COLORS = {
     "Actions": "#E377C2",
     "Allocation flexible": "#9467BD",
     "Immobilier": "#8C564B",
-    "Long-Short": "#7F7F7F",
+    "Performance absolue": "#7F7F7F",
     "Private Equity": "#D62728",
     "Produit structuré": "#2CA02C",
     "Non classé": "#BCBD22",

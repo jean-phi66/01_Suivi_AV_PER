@@ -1,0 +1,1757 @@
+[
+  {
+    "id": "xpro_2026_versements_complementaires",
+    "nom": "XPRO 2026 - Versements complémentaires",
+    "description": "Allocation XPRO 2026 versements ponctuels / complémentaires (25 % Fonds €, 25 % Produits structurés, 25 % Obligations datées, 25 % Private Equity).",
+    "operations": [
+      "arbitrage",
+      "versement_complementaire"
+    ],
+    "fonds": [
+      {
+        "Nom": "Actif général Suravenir",
+        "Code ISIN": "QUA000001322",
+        "Type": "Support en euro",
+        "Poids (%)": 25.0
+      },
+      {
+        "Nom": "Exceltis Rendement Janvier 2027",
+        "Code ISIN": "FRBCP1262195",
+        "Type": "Produits Structurés",
+        "Poids (%)": 25.0
+      },
+      {
+        "Nom": "Carmignac Credit 2031 A EUR Acc",
+        "Code ISIN": "FR001400U4S3",
+        "Type": "Obligataire",
+        "Poids (%)": 9.0
+      },
+      {
+        "Nom": "Tikehau 2031 R-Acc-EUR",
+        "Code ISIN": "FR001400UP68",
+        "Type": "Obligataire",
+        "Poids (%)": 8.0
+      },
+      {
+        "Nom": "IVO IG 2030 R",
+        "Code ISIN": "FR001400SJA2",
+        "Type": "Obligataire",
+        "Poids (%)": 8.0
+      },
+      {
+        "Nom": "FCPR Elevation Miriad Vie A",
+        "Code ISIN": "FR001400K5J1",
+        "Type": "FCPR",
+        "Poids (%)": 9.0
+      },
+      {
+        "Nom": "Eurazeo Private Value Europe 3 C",
+        "Code ISIN": "FR0013301553",
+        "Type": "FCPR",
+        "Poids (%)": 8.0
+      },
+      {
+        "Nom": "FCPR Apeo A",
+        "Code ISIN": "FR0013533619",
+        "Type": "FCPR",
+        "Poids (%)": 8.0
+      }
+    ]
+  },
+  {
+    "id": "xpro_2026_versements_programmes",
+    "nom": "XPRO 2026 - Versements programmés",
+    "description": "Allocation XPRO 2026 versements programmés — poche dynamique (4 supports actions équipondérés à 25 %).",
+    "operations": [
+      "versement_programme",
+      "dynamisation_progressive"
+    ],
+    "fonds": [
+      {
+        "Nom": "First Eagle Amundi International Fund AU",
+        "Code ISIN": "LU0068578508",
+        "Type": "Actions",
+        "Poids (%)": 25.0
+      },
+      {
+        "Nom": "FF World Fund A Acc EUR",
+        "Code ISIN": "LU1261432659",
+        "Type": "Actions",
+        "Poids (%)": 25.0
+      },
+      {
+        "Nom": "BlackRock US Flexible Equity Fund E2",
+        "Code ISIN": "LU0171296949",
+        "Type": "Actions",
+        "Poids (%)": 25.0
+      },
+      {
+        "Nom": "BGF Systematic Global SmallCap A2 USD",
+        "Code ISIN": "LU0054578231",
+        "Type": "Actions",
+        "Poids (%)": 25.0
+      }
+    ]
+  },
+  {
+    "id": "roadshow_2026_selection_supports_slide_21",
+    "nom": "Roadshow 2026 - Sélection supports (Slide 21)",
+    "description": "Liste équipondérée des supports détaillés de la slide 21 (02-Allocation-d-actifs-Roadshows-2026-OK.pdf — UC2027).",
+    "operations": [
+      "arbitrage",
+      "versement_complementaire",
+      "versement_programme",
+      "dynamisation_progressive"
+    ],
+    "fonds": [
+      {
+        "Nom": "Lazard Credit Fi SRI RVC EUR",
+        "Code ISIN": "FR0010752543",
+        "Type": "Obligataire",
+        "Poids (%)": 1.69
+      },
+      {
+        "Nom": "Keren Corporate C",
+        "Code ISIN": "FR0010697532",
+        "Type": "Obligataire",
+        "Poids (%)": 1.69
+      },
+      {
+        "Nom": "EdR SICAV Short Duration Credit A EUR",
+        "Code ISIN": "FR0013460920",
+        "Type": "Obligataire",
+        "Poids (%)": 1.69
+      },
+      {
+        "Nom": "Carmignac Pf Credit A EUR Acc",
+        "Code ISIN": "LU1623762843",
+        "Type": "Obligataire",
+        "Poids (%)": 1.69
+      },
+      {
+        "Nom": "Axiom Obligataire RC EUR(v)",
+        "Code ISIN": "LU1876460905",
+        "Type": "Obligataire",
+        "Poids (%)": 1.69
+      },
+      {
+        "Nom": "R-co Conviction Credit Euro C EUR",
+        "Code ISIN": "FR0007008750",
+        "Type": "Obligataire",
+        "Poids (%)": 1.69
+      },
+      {
+        "Nom": "Carmignac Pf EM Debt A EUR Acc",
+        "Code ISIN": "LU1623763221",
+        "Type": "Obligataire",
+        "Poids (%)": 1.69
+      },
+      {
+        "Nom": "Carmignac Credit 2031 A EUR Acc",
+        "Code ISIN": "FR001400U4S3",
+        "Type": "Obligataire",
+        "Poids (%)": 1.69
+      },
+      {
+        "Nom": "EdR SICAV Millesima 2032 A EUR",
+        "Code ISIN": "FR00140120M2",
+        "Type": "Obligataire",
+        "Poids (%)": 1.69
+      },
+      {
+        "Nom": "Sycoyield 2032 RC",
+        "Code ISIN": "FR0014010IG3",
+        "Type": "Obligataire",
+        "Poids (%)": 1.69
+      },
+      {
+        "Nom": "IVO 2032 P",
+        "Code ISIN": "FR0014010ET5",
+        "Type": "Obligataire",
+        "Poids (%)": 1.69
+      },
+      {
+        "Nom": "Keren 2032 C",
+        "Code ISIN": "FR0014013NN3",
+        "Type": "Obligataire",
+        "Poids (%)": 1.69
+      },
+      {
+        "Nom": "Sunny US Corporate 2031 R",
+        "Code ISIN": "FR0014010TQ9",
+        "Type": "Obligataire",
+        "Poids (%)": 1.69
+      },
+      {
+        "Nom": "Coloc Selection A",
+        "Code ISIN": "FR0014010ZY0",
+        "Type": "Immobilier",
+        "Poids (%)": 1.69
+      },
+      {
+        "Nom": "Territoires Avenir",
+        "Code ISIN": "FR001400A217",
+        "Type": "Immobilier",
+        "Poids (%)": 1.69
+      },
+      {
+        "Nom": "Epargne Pierre",
+        "Code ISIN": "QUA000006529",
+        "Type": "Immobilier",
+        "Poids (%)": 1.69
+      },
+      {
+        "Nom": "SCI Atream Euro Hospitality C",
+        "Code ISIN": "FR0013403599",
+        "Type": "Immobilier",
+        "Poids (%)": 1.69
+      },
+      {
+        "Nom": "Eleva Abs Return Europe Fd A2 EUR Acc",
+        "Code ISIN": "LU1920211973",
+        "Type": "Performance absolue",
+        "Poids (%)": 1.69
+      },
+      {
+        "Nom": "Eleva Absolute Return Dynamic A2 EUR acc",
+        "Code ISIN": "LU2719142965",
+        "Type": "Performance absolue",
+        "Poids (%)": 1.69
+      },
+      {
+        "Nom": "JPMF Europe Eq Abs Alpha A Perf Acc EUR",
+        "Code ISIN": "LU1001747408",
+        "Type": "Performance absolue",
+        "Poids (%)": 1.69
+      },
+      {
+        "Nom": "Pictet TR-Atlas P EUR Acc",
+        "Code ISIN": "LU1433232854",
+        "Type": "Performance absolue",
+        "Poids (%)": 1.69
+      },
+      {
+        "Nom": "Eleva Global Bonds Opportunit A2 EUR Acc",
+        "Code ISIN": "LU2168540636",
+        "Type": "Performance absolue",
+        "Poids (%)": 1.69
+      },
+      {
+        "Nom": "BDL Rempart C",
+        "Code ISIN": "FR0010174144",
+        "Type": "Performance absolue",
+        "Poids (%)": 1.69
+      },
+      {
+        "Nom": "Varenne Long Short A-EUR",
+        "Code ISIN": "LU2722194946",
+        "Type": "Performance absolue",
+        "Poids (%)": 1.69
+      },
+      {
+        "Nom": "Echiquier Absolute Return Credit A",
+        "Code ISIN": "FR001400Y4C3",
+        "Type": "Performance absolue",
+        "Poids (%)": 1.69
+      },
+      {
+        "Nom": "Helium Selection B-EUR",
+        "Code ISIN": "LU1112771503",
+        "Type": "Performance absolue",
+        "Poids (%)": 1.69
+      },
+      {
+        "Nom": "BDL Convictions C",
+        "Code ISIN": "FR0010651224",
+        "Type": "Actions",
+        "Poids (%)": 1.69
+      },
+      {
+        "Nom": "HMG Rendement D",
+        "Code ISIN": "FR0007495049",
+        "Type": "Allocation d'actifs",
+        "Poids (%)": 1.69
+      },
+      {
+        "Nom": "Varenne Global A EUR",
+        "Code ISIN": "LU2358389745",
+        "Type": "Allocation d'actifs",
+        "Poids (%)": 1.69
+      },
+      {
+        "Nom": "Varenne Valeur A EUR",
+        "Code ISIN": "LU2358392376",
+        "Type": "Allocation d'actifs",
+        "Poids (%)": 1.69
+      },
+      {
+        "Nom": "R-co OPAL Equilibre C EUR",
+        "Code ISIN": "FR0000981458",
+        "Type": "Allocation d'actifs",
+        "Poids (%)": 1.69
+      },
+      {
+        "Nom": "BDL Transitions Megatrends C",
+        "Code ISIN": "LU1988108350",
+        "Type": "Actions",
+        "Poids (%)": 1.69
+      },
+      {
+        "Nom": "Clartan Valeurs C",
+        "Code ISIN": "LU1100076550",
+        "Type": "Actions",
+        "Poids (%)": 1.69
+      },
+      {
+        "Nom": "DNCA Invest Eurose A EUR",
+        "Code ISIN": "LU0284394235",
+        "Type": "Allocation d'actifs",
+        "Poids (%)": 1.69
+      },
+      {
+        "Nom": "SICAV Echiquier World Equity Growth A",
+        "Code ISIN": "FR0010859769",
+        "Type": "Actions",
+        "Poids (%)": 1.69
+      },
+      {
+        "Nom": "Carmignac Patrimoine A EUR Acc",
+        "Code ISIN": "FR0010135103",
+        "Type": "Allocation d'actifs",
+        "Poids (%)": 1.69
+      },
+      {
+        "Nom": "EdR SICAV Global Resilience A EUR",
+        "Code ISIN": "FR001400RZ04",
+        "Type": "Actions",
+        "Poids (%)": 1.69
+      },
+      {
+        "Nom": "Echiquier Artificial Intelligence B",
+        "Code ISIN": "LU1819480192",
+        "Type": "Actions",
+        "Poids (%)": 1.69
+      },
+      {
+        "Nom": "Global Technology Fund A EUR Dist",
+        "Code ISIN": "LU0099574567",
+        "Type": "Actions",
+        "Poids (%)": 1.69
+      },
+      {
+        "Nom": "Pictet Robotics P EUR Acc",
+        "Code ISIN": "LU1279334210",
+        "Type": "Actions",
+        "Poids (%)": 1.69
+      },
+      {
+        "Nom": "Echiquier Space B",
+        "Code ISIN": "LU2466448532",
+        "Type": "Actions",
+        "Poids (%)": 1.69
+      },
+      {
+        "Nom": "EdR Fd Healthcare A EUR",
+        "Code ISIN": "LU1160356009",
+        "Type": "Actions",
+        "Poids (%)": 1.69
+      },
+      {
+        "Nom": "Pictet Biotech HP EUR Acc",
+        "Code ISIN": "LU0190161025",
+        "Type": "Actions",
+        "Poids (%)": 1.69
+      },
+      {
+        "Nom": "JPMF Global Healthcare A Acc EUR",
+        "Code ISIN": "LU0880062913",
+        "Type": "Actions",
+        "Poids (%)": 1.69
+      },
+      {
+        "Nom": "DNCA Invest Sustain Climate A EUR",
+        "Code ISIN": "LU2254337392",
+        "Type": "Actions",
+        "Poids (%)": 1.69
+      },
+      {
+        "Nom": "Mandarine Global Transition R",
+        "Code ISIN": "LU2257980289",
+        "Type": "Actions",
+        "Poids (%)": 1.69
+      },
+      {
+        "Nom": "BGF Sustainable Energy Fund A2 EUR",
+        "Code ISIN": "LU0171289902",
+        "Type": "Actions",
+        "Poids (%)": 1.69
+      },
+      {
+        "Nom": "CPR Invest Global Resources A EUR Acc",
+        "Code ISIN": "LU1989769036",
+        "Type": "Actions",
+        "Poids (%)": 1.69
+      },
+      {
+        "Nom": "Pictet Clean Energy Transition P EUR Acc",
+        "Code ISIN": "LU0280435388",
+        "Type": "Actions",
+        "Poids (%)": 1.69
+      },
+      {
+        "Nom": "Magellan C",
+        "Code ISIN": "FR0000292278",
+        "Type": "Actions",
+        "Poids (%)": 1.69
+      },
+      {
+        "Nom": "JPMF EmergM Sust Equity A Acc EUR",
+        "Code ISIN": "LU2051469034",
+        "Type": "Actions",
+        "Poids (%)": 1.69
+      },
+      {
+        "Nom": "Carmignac Emergents A EUR Acc",
+        "Code ISIN": "FR0010149302",
+        "Type": "Actions",
+        "Poids (%)": 1.69
+      },
+      {
+        "Nom": "Lazard Actions Emergentes RC EUR",
+        "Code ISIN": "FR0010380675",
+        "Type": "Actions",
+        "Poids (%)": 1.69
+      },
+      {
+        "Nom": "Ardian Access Solution A",
+        "Code ISIN": "FR001400AUA7",
+        "Type": "FCPR",
+        "Poids (%)": 1.69
+      },
+      {
+        "Nom": "Eiffel Infrastructures Vertes C",
+        "Code ISIN": "FR001400BCG0",
+        "Type": "FCPR",
+        "Poids (%)": 1.69
+      },
+      {
+        "Nom": "FCPR Apeo A",
+        "Code ISIN": "FR0013533619",
+        "Type": "FCPR",
+        "Poids (%)": 1.69
+      },
+      {
+        "Nom": "Isatis Capital Vie & Retraite",
+        "Code ISIN": "FR0013222353",
+        "Type": "FCPR",
+        "Poids (%)": 1.69
+      },
+      {
+        "Nom": "FCPR Elevation Miriad Vie A",
+        "Code ISIN": "FR001400K5J1",
+        "Type": "FCPR",
+        "Poids (%)": 1.69
+      },
+      {
+        "Nom": "FCPR Mirova Green Impact Private Eq B3",
+        "Code ISIN": "FR001400DOC0",
+        "Type": "FCPR",
+        "Poids (%)": 1.98
+      }
+    ]
+  },
+  {
+    "id": "roadshow_2026_cristalliance_avenir",
+    "nom": "Roadshow 2026 - Cristalliance Avenir",
+    "description": "Supports ouverts de la sélection Roadshow 2026 (Slide 21) pour Cristalliance Avenir (SurAvenir AV — 54 fonds équipondérés, 5 exclus ; allocation Optimiz-Portfolio #1041148).",
+    "operations": [
+      "arbitrage",
+      "versement_complementaire",
+      "versement_programme",
+      "dynamisation_progressive"
+    ],
+    "fonds": [
+      {
+        "Nom": "Lazard Credit Fi SRI RVC EUR",
+        "Code ISIN": "FR0010752543",
+        "Type": "Obligataire",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "Keren Corporate C",
+        "Code ISIN": "FR0010697532",
+        "Type": "Obligataire",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "EdR SICAV Short Duration Credit A EUR",
+        "Code ISIN": "FR0013460920",
+        "Type": "Obligataire",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "Carmignac Pf Credit A EUR Acc",
+        "Code ISIN": "LU1623762843",
+        "Type": "Obligataire",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "Axiom Obligataire RC EUR(v)",
+        "Code ISIN": "LU1876460905",
+        "Type": "Obligataire",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "R-co Conviction Credit Euro C EUR",
+        "Code ISIN": "FR0007008750",
+        "Type": "Obligataire",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "Carmignac Pf EM Debt A EUR Acc",
+        "Code ISIN": "LU1623763221",
+        "Type": "Obligataire",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "Carmignac Credit 2031 A EUR Acc",
+        "Code ISIN": "FR001400U4S3",
+        "Type": "Obligataire",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "EdR SICAV Millesima 2032 A EUR",
+        "Code ISIN": "FR00140120M2",
+        "Type": "Obligataire",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "Sycoyield 2032 RC",
+        "Code ISIN": "FR0014010IG3",
+        "Type": "Obligataire",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "IVO 2032 P",
+        "Code ISIN": "FR0014010ET5",
+        "Type": "Obligataire",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "Keren 2032 C",
+        "Code ISIN": "FR0014013NN3",
+        "Type": "Obligataire",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "Sunny US Corporate 2031 R",
+        "Code ISIN": "FR0014010TQ9",
+        "Type": "Obligataire",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "Coloc Selection A",
+        "Code ISIN": "FR0014010ZY0",
+        "Type": "Immobilier",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "Territoires Avenir",
+        "Code ISIN": "FR001400A217",
+        "Type": "Immobilier",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "Eleva Abs Return Europe Fd A2 EUR Acc",
+        "Code ISIN": "LU1920211973",
+        "Type": "Performance absolue",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "Eleva Absolute Return Dynamic A2 EUR acc",
+        "Code ISIN": "LU2719142965",
+        "Type": "Performance absolue",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "JPMF Europe Eq Abs Alpha A Perf Acc EUR",
+        "Code ISIN": "LU1001747408",
+        "Type": "Performance absolue",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "Pictet TR-Atlas P EUR Acc",
+        "Code ISIN": "LU1433232854",
+        "Type": "Performance absolue",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "Eleva Global Bonds Opportunit A2 EUR Acc",
+        "Code ISIN": "LU2168540636",
+        "Type": "Performance absolue",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "BDL Rempart C",
+        "Code ISIN": "FR0010174144",
+        "Type": "Performance absolue",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "Varenne Long Short A-EUR",
+        "Code ISIN": "LU2722194946",
+        "Type": "Performance absolue",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "Helium Selection B-EUR",
+        "Code ISIN": "LU1112771503",
+        "Type": "Performance absolue",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "BDL Convictions C",
+        "Code ISIN": "FR0010651224",
+        "Type": "Actions",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "HMG Rendement D",
+        "Code ISIN": "FR0007495049",
+        "Type": "Allocation d'actifs",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "Varenne Global A EUR",
+        "Code ISIN": "LU2358389745",
+        "Type": "Allocation d'actifs",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "Varenne Valeur A EUR",
+        "Code ISIN": "LU2358392376",
+        "Type": "Allocation d'actifs",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "R-co OPAL Equilibre C EUR",
+        "Code ISIN": "FR0000981458",
+        "Type": "Allocation d'actifs",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "BDL Transitions Megatrends C",
+        "Code ISIN": "LU1988108350",
+        "Type": "Actions",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "Clartan Valeurs C",
+        "Code ISIN": "LU1100076550",
+        "Type": "Actions",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "DNCA Invest Eurose A EUR",
+        "Code ISIN": "LU0284394235",
+        "Type": "Allocation d'actifs",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "SICAV Echiquier World Equity Growth A",
+        "Code ISIN": "FR0010859769",
+        "Type": "Actions",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "Carmignac Patrimoine A EUR Acc",
+        "Code ISIN": "FR0010135103",
+        "Type": "Allocation d'actifs",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "EdR SICAV Global Resilience A EUR",
+        "Code ISIN": "FR001400RZ04",
+        "Type": "Actions",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "Echiquier Artificial Intelligence B",
+        "Code ISIN": "LU1819480192",
+        "Type": "Actions",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "Global Technology Fund A EUR Dist",
+        "Code ISIN": "LU0099574567",
+        "Type": "Actions",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "Pictet Robotics P EUR Acc",
+        "Code ISIN": "LU1279334210",
+        "Type": "Actions",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "Echiquier Space B",
+        "Code ISIN": "LU2466448532",
+        "Type": "Actions",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "Pictet Biotech HP EUR Acc",
+        "Code ISIN": "LU0190161025",
+        "Type": "Actions",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "JPMF Global Healthcare A Acc EUR",
+        "Code ISIN": "LU0880062913",
+        "Type": "Actions",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "DNCA Invest Sustain Climate A EUR",
+        "Code ISIN": "LU2254337392",
+        "Type": "Actions",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "Mandarine Global Transition R",
+        "Code ISIN": "LU2257980289",
+        "Type": "Actions",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "BGF Sustainable Energy Fund A2 EUR",
+        "Code ISIN": "LU0171289902",
+        "Type": "Actions",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "CPR Invest Global Resources A EUR Acc",
+        "Code ISIN": "LU1989769036",
+        "Type": "Actions",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "Pictet Clean Energy Transition P EUR Acc",
+        "Code ISIN": "LU0280435388",
+        "Type": "Actions",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "Magellan C",
+        "Code ISIN": "FR0000292278",
+        "Type": "Actions",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "JPMF EmergM Sust Equity A Acc EUR",
+        "Code ISIN": "LU2051469034",
+        "Type": "Actions",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "Carmignac Emergents A EUR Acc",
+        "Code ISIN": "FR0010149302",
+        "Type": "Actions",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "Lazard Actions Emergentes RC EUR",
+        "Code ISIN": "FR0010380675",
+        "Type": "Actions",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "Ardian Access Solution A",
+        "Code ISIN": "FR001400AUA7",
+        "Type": "FCPR",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "Eiffel Infrastructures Vertes C",
+        "Code ISIN": "FR001400BCG0",
+        "Type": "FCPR",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "FCPR Apeo A",
+        "Code ISIN": "FR0013533619",
+        "Type": "FCPR",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "Isatis Capital Vie & Retraite",
+        "Code ISIN": "FR0013222353",
+        "Type": "FCPR",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "FCPR Elevation Miriad Vie A",
+        "Code ISIN": "FR001400K5J1",
+        "Type": "FCPR",
+        "Poids (%)": 1.95
+      }
+    ]
+  },
+  {
+    "id": "roadshow_2026_pertinence_retraite",
+    "nom": "Roadshow 2026 - PERtinence Retraite",
+    "description": "Supports ouverts de la sélection Roadshow 2026 (Slide 21) pour PERtinence Retraite (SurAvenir PER — 54 fonds équipondérés, 5 exclus ; allocation Optimiz-Portfolio #1041151).",
+    "operations": [
+      "arbitrage",
+      "versement_complementaire",
+      "versement_programme",
+      "dynamisation_progressive"
+    ],
+    "fonds": [
+      {
+        "Nom": "Lazard Credit Fi SRI RVC EUR",
+        "Code ISIN": "FR0010752543",
+        "Type": "Obligataire",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "Keren Corporate C",
+        "Code ISIN": "FR0010697532",
+        "Type": "Obligataire",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "EdR SICAV Short Duration Credit A EUR",
+        "Code ISIN": "FR0013460920",
+        "Type": "Obligataire",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "Carmignac Pf Credit A EUR Acc",
+        "Code ISIN": "LU1623762843",
+        "Type": "Obligataire",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "Axiom Obligataire RC EUR(v)",
+        "Code ISIN": "LU1876460905",
+        "Type": "Obligataire",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "R-co Conviction Credit Euro C EUR",
+        "Code ISIN": "FR0007008750",
+        "Type": "Obligataire",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "Carmignac Pf EM Debt A EUR Acc",
+        "Code ISIN": "LU1623763221",
+        "Type": "Obligataire",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "Carmignac Credit 2031 A EUR Acc",
+        "Code ISIN": "FR001400U4S3",
+        "Type": "Obligataire",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "EdR SICAV Millesima 2032 A EUR",
+        "Code ISIN": "FR00140120M2",
+        "Type": "Obligataire",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "Sycoyield 2032 RC",
+        "Code ISIN": "FR0014010IG3",
+        "Type": "Obligataire",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "IVO 2032 P",
+        "Code ISIN": "FR0014010ET5",
+        "Type": "Obligataire",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "Keren 2032 C",
+        "Code ISIN": "FR0014013NN3",
+        "Type": "Obligataire",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "Sunny US Corporate 2031 R",
+        "Code ISIN": "FR0014010TQ9",
+        "Type": "Obligataire",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "Coloc Selection A",
+        "Code ISIN": "FR0014010ZY0",
+        "Type": "Immobilier",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "Territoires Avenir",
+        "Code ISIN": "FR001400A217",
+        "Type": "Immobilier",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "Eleva Abs Return Europe Fd A2 EUR Acc",
+        "Code ISIN": "LU1920211973",
+        "Type": "Performance absolue",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "Eleva Absolute Return Dynamic A2 EUR acc",
+        "Code ISIN": "LU2719142965",
+        "Type": "Performance absolue",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "JPMF Europe Eq Abs Alpha A Perf Acc EUR",
+        "Code ISIN": "LU1001747408",
+        "Type": "Performance absolue",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "Pictet TR-Atlas P EUR Acc",
+        "Code ISIN": "LU1433232854",
+        "Type": "Performance absolue",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "Eleva Global Bonds Opportunit A2 EUR Acc",
+        "Code ISIN": "LU2168540636",
+        "Type": "Performance absolue",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "BDL Rempart C",
+        "Code ISIN": "FR0010174144",
+        "Type": "Performance absolue",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "Varenne Long Short A-EUR",
+        "Code ISIN": "LU2722194946",
+        "Type": "Performance absolue",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "Helium Selection B-EUR",
+        "Code ISIN": "LU1112771503",
+        "Type": "Performance absolue",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "BDL Convictions C",
+        "Code ISIN": "FR0010651224",
+        "Type": "Actions",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "HMG Rendement D",
+        "Code ISIN": "FR0007495049",
+        "Type": "Allocation d'actifs",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "Varenne Global A EUR",
+        "Code ISIN": "LU2358389745",
+        "Type": "Allocation d'actifs",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "Varenne Valeur A EUR",
+        "Code ISIN": "LU2358392376",
+        "Type": "Allocation d'actifs",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "R-co OPAL Equilibre C EUR",
+        "Code ISIN": "FR0000981458",
+        "Type": "Allocation d'actifs",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "BDL Transitions Megatrends C",
+        "Code ISIN": "LU1988108350",
+        "Type": "Actions",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "Clartan Valeurs C",
+        "Code ISIN": "LU1100076550",
+        "Type": "Actions",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "DNCA Invest Eurose A EUR",
+        "Code ISIN": "LU0284394235",
+        "Type": "Allocation d'actifs",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "SICAV Echiquier World Equity Growth A",
+        "Code ISIN": "FR0010859769",
+        "Type": "Actions",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "Carmignac Patrimoine A EUR Acc",
+        "Code ISIN": "FR0010135103",
+        "Type": "Allocation d'actifs",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "EdR SICAV Global Resilience A EUR",
+        "Code ISIN": "FR001400RZ04",
+        "Type": "Actions",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "Echiquier Artificial Intelligence B",
+        "Code ISIN": "LU1819480192",
+        "Type": "Actions",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "Global Technology Fund A EUR Dist",
+        "Code ISIN": "LU0099574567",
+        "Type": "Actions",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "Pictet Robotics P EUR Acc",
+        "Code ISIN": "LU1279334210",
+        "Type": "Actions",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "Echiquier Space B",
+        "Code ISIN": "LU2466448532",
+        "Type": "Actions",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "Pictet Biotech HP EUR Acc",
+        "Code ISIN": "LU0190161025",
+        "Type": "Actions",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "JPMF Global Healthcare A Acc EUR",
+        "Code ISIN": "LU0880062913",
+        "Type": "Actions",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "DNCA Invest Sustain Climate A EUR",
+        "Code ISIN": "LU2254337392",
+        "Type": "Actions",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "Mandarine Global Transition R",
+        "Code ISIN": "LU2257980289",
+        "Type": "Actions",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "BGF Sustainable Energy Fund A2 EUR",
+        "Code ISIN": "LU0171289902",
+        "Type": "Actions",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "CPR Invest Global Resources A EUR Acc",
+        "Code ISIN": "LU1989769036",
+        "Type": "Actions",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "Pictet Clean Energy Transition P EUR Acc",
+        "Code ISIN": "LU0280435388",
+        "Type": "Actions",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "Magellan C",
+        "Code ISIN": "FR0000292278",
+        "Type": "Actions",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "JPMF EmergM Sust Equity A Acc EUR",
+        "Code ISIN": "LU2051469034",
+        "Type": "Actions",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "Carmignac Emergents A EUR Acc",
+        "Code ISIN": "FR0010149302",
+        "Type": "Actions",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "Lazard Actions Emergentes RC EUR",
+        "Code ISIN": "FR0010380675",
+        "Type": "Actions",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "Ardian Access Solution A",
+        "Code ISIN": "FR001400AUA7",
+        "Type": "FCPR",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "Eiffel Infrastructures Vertes C",
+        "Code ISIN": "FR001400BCG0",
+        "Type": "FCPR",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "FCPR Apeo A",
+        "Code ISIN": "FR0013533619",
+        "Type": "FCPR",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "Isatis Capital Vie & Retraite",
+        "Code ISIN": "FR0013222353",
+        "Type": "FCPR",
+        "Poids (%)": 1.85
+      },
+      {
+        "Nom": "FCPR Elevation Miriad Vie A",
+        "Code ISIN": "FR001400K5J1",
+        "Type": "FCPR",
+        "Poids (%)": 1.95
+      }
+    ]
+  },
+  {
+    "id": "roadshow_2026_cristalliance_evoluvie",
+    "nom": "Roadshow 2026 - Cristalliance EvoluVie",
+    "description": "Supports ouverts de la sélection Roadshow 2026 (Slide 21) pour Cristalliance EvoluVie (APICIL AV — 51 fonds équipondérés, 8 exclus ; allocation Optimiz-Portfolio #1041153).",
+    "operations": [
+      "arbitrage",
+      "versement_complementaire",
+      "versement_programme",
+      "dynamisation_progressive"
+    ],
+    "fonds": [
+      {
+        "Nom": "Lazard Credit Fi SRI RVC EUR",
+        "Code ISIN": "FR0010752543",
+        "Type": "Obligataire",
+        "Poids (%)": 1.96
+      },
+      {
+        "Nom": "Keren Corporate C",
+        "Code ISIN": "FR0010697532",
+        "Type": "Obligataire",
+        "Poids (%)": 1.96
+      },
+      {
+        "Nom": "EdR SICAV Short Duration Credit A EUR",
+        "Code ISIN": "FR0013460920",
+        "Type": "Obligataire",
+        "Poids (%)": 1.96
+      },
+      {
+        "Nom": "Carmignac Pf Credit A EUR Acc",
+        "Code ISIN": "LU1623762843",
+        "Type": "Obligataire",
+        "Poids (%)": 1.96
+      },
+      {
+        "Nom": "Axiom Obligataire RC EUR(v)",
+        "Code ISIN": "LU1876460905",
+        "Type": "Obligataire",
+        "Poids (%)": 1.96
+      },
+      {
+        "Nom": "R-co Conviction Credit Euro C EUR",
+        "Code ISIN": "FR0007008750",
+        "Type": "Obligataire",
+        "Poids (%)": 1.96
+      },
+      {
+        "Nom": "Carmignac Credit 2031 A EUR Acc",
+        "Code ISIN": "FR001400U4S3",
+        "Type": "Obligataire",
+        "Poids (%)": 1.96
+      },
+      {
+        "Nom": "EdR SICAV Millesima 2032 A EUR",
+        "Code ISIN": "FR00140120M2",
+        "Type": "Obligataire",
+        "Poids (%)": 1.96
+      },
+      {
+        "Nom": "Sycoyield 2032 RC",
+        "Code ISIN": "FR0014010IG3",
+        "Type": "Obligataire",
+        "Poids (%)": 1.96
+      },
+      {
+        "Nom": "IVO 2032 P",
+        "Code ISIN": "FR0014010ET5",
+        "Type": "Obligataire",
+        "Poids (%)": 1.96
+      },
+      {
+        "Nom": "Keren 2032 C",
+        "Code ISIN": "FR0014013NN3",
+        "Type": "Obligataire",
+        "Poids (%)": 1.96
+      },
+      {
+        "Nom": "Sunny US Corporate 2031 R",
+        "Code ISIN": "FR0014010TQ9",
+        "Type": "Obligataire",
+        "Poids (%)": 1.96
+      },
+      {
+        "Nom": "Epargne Pierre",
+        "Code ISIN": "QUA000006529",
+        "Type": "Immobilier",
+        "Poids (%)": 1.96
+      },
+      {
+        "Nom": "SCI Atream Euro Hospitality C",
+        "Code ISIN": "FR0013403599",
+        "Type": "Immobilier",
+        "Poids (%)": 1.96
+      },
+      {
+        "Nom": "Eleva Abs Return Europe Fd A2 EUR Acc",
+        "Code ISIN": "LU1920211973",
+        "Type": "Performance absolue",
+        "Poids (%)": 1.96
+      },
+      {
+        "Nom": "Eleva Absolute Return Dynamic A2 EUR acc",
+        "Code ISIN": "LU2719142965",
+        "Type": "Performance absolue",
+        "Poids (%)": 1.96
+      },
+      {
+        "Nom": "JPMF Europe Eq Abs Alpha A Perf Acc EUR",
+        "Code ISIN": "LU1001747408",
+        "Type": "Performance absolue",
+        "Poids (%)": 1.96
+      },
+      {
+        "Nom": "Pictet TR-Atlas P EUR Acc",
+        "Code ISIN": "LU1433232854",
+        "Type": "Performance absolue",
+        "Poids (%)": 1.96
+      },
+      {
+        "Nom": "Eleva Global Bonds Opportunit A2 EUR Acc",
+        "Code ISIN": "LU2168540636",
+        "Type": "Performance absolue",
+        "Poids (%)": 1.96
+      },
+      {
+        "Nom": "BDL Rempart C",
+        "Code ISIN": "FR0010174144",
+        "Type": "Performance absolue",
+        "Poids (%)": 1.96
+      },
+      {
+        "Nom": "Varenne Long Short A-EUR",
+        "Code ISIN": "LU2722194946",
+        "Type": "Performance absolue",
+        "Poids (%)": 1.96
+      },
+      {
+        "Nom": "Echiquier Absolute Return Credit A",
+        "Code ISIN": "FR001400Y4C3",
+        "Type": "Performance absolue",
+        "Poids (%)": 1.96
+      },
+      {
+        "Nom": "Helium Selection B-EUR",
+        "Code ISIN": "LU1112771503",
+        "Type": "Performance absolue",
+        "Poids (%)": 1.96
+      },
+      {
+        "Nom": "BDL Convictions C",
+        "Code ISIN": "FR0010651224",
+        "Type": "Actions",
+        "Poids (%)": 1.96
+      },
+      {
+        "Nom": "HMG Rendement D",
+        "Code ISIN": "FR0007495049",
+        "Type": "Allocation d'actifs",
+        "Poids (%)": 1.96
+      },
+      {
+        "Nom": "Varenne Global A EUR",
+        "Code ISIN": "LU2358389745",
+        "Type": "Allocation d'actifs",
+        "Poids (%)": 1.96
+      },
+      {
+        "Nom": "Varenne Valeur A EUR",
+        "Code ISIN": "LU2358392376",
+        "Type": "Allocation d'actifs",
+        "Poids (%)": 1.96
+      },
+      {
+        "Nom": "R-co OPAL Equilibre C EUR",
+        "Code ISIN": "FR0000981458",
+        "Type": "Allocation d'actifs",
+        "Poids (%)": 1.96
+      },
+      {
+        "Nom": "BDL Transitions Megatrends C",
+        "Code ISIN": "LU1988108350",
+        "Type": "Actions",
+        "Poids (%)": 1.96
+      },
+      {
+        "Nom": "Clartan Valeurs C",
+        "Code ISIN": "LU1100076550",
+        "Type": "Actions",
+        "Poids (%)": 1.96
+      },
+      {
+        "Nom": "DNCA Invest Eurose A EUR",
+        "Code ISIN": "LU0284394235",
+        "Type": "Allocation d'actifs",
+        "Poids (%)": 1.96
+      },
+      {
+        "Nom": "SICAV Echiquier World Equity Growth A",
+        "Code ISIN": "FR0010859769",
+        "Type": "Actions",
+        "Poids (%)": 1.96
+      },
+      {
+        "Nom": "Carmignac Patrimoine A EUR Acc",
+        "Code ISIN": "FR0010135103",
+        "Type": "Allocation d'actifs",
+        "Poids (%)": 1.96
+      },
+      {
+        "Nom": "EdR SICAV Global Resilience A EUR",
+        "Code ISIN": "FR001400RZ04",
+        "Type": "Actions",
+        "Poids (%)": 1.96
+      },
+      {
+        "Nom": "Echiquier Artificial Intelligence B",
+        "Code ISIN": "LU1819480192",
+        "Type": "Actions",
+        "Poids (%)": 1.96
+      },
+      {
+        "Nom": "Global Technology Fund A EUR Dist",
+        "Code ISIN": "LU0099574567",
+        "Type": "Actions",
+        "Poids (%)": 1.96
+      },
+      {
+        "Nom": "Pictet Robotics P EUR Acc",
+        "Code ISIN": "LU1279334210",
+        "Type": "Actions",
+        "Poids (%)": 1.96
+      },
+      {
+        "Nom": "Echiquier Space B",
+        "Code ISIN": "LU2466448532",
+        "Type": "Actions",
+        "Poids (%)": 1.96
+      },
+      {
+        "Nom": "EdR Fd Healthcare A EUR",
+        "Code ISIN": "LU1160356009",
+        "Type": "Actions",
+        "Poids (%)": 1.96
+      },
+      {
+        "Nom": "Pictet Biotech HP EUR Acc",
+        "Code ISIN": "LU0190161025",
+        "Type": "Actions",
+        "Poids (%)": 1.96
+      },
+      {
+        "Nom": "JPMF Global Healthcare A Acc EUR",
+        "Code ISIN": "LU0880062913",
+        "Type": "Actions",
+        "Poids (%)": 1.96
+      },
+      {
+        "Nom": "DNCA Invest Sustain Climate A EUR",
+        "Code ISIN": "LU2254337392",
+        "Type": "Actions",
+        "Poids (%)": 1.96
+      },
+      {
+        "Nom": "Mandarine Global Transition R",
+        "Code ISIN": "LU2257980289",
+        "Type": "Actions",
+        "Poids (%)": 1.96
+      },
+      {
+        "Nom": "BGF Sustainable Energy Fund A2 EUR",
+        "Code ISIN": "LU0171289902",
+        "Type": "Actions",
+        "Poids (%)": 1.96
+      },
+      {
+        "Nom": "CPR Invest Global Resources A EUR Acc",
+        "Code ISIN": "LU1989769036",
+        "Type": "Actions",
+        "Poids (%)": 1.96
+      },
+      {
+        "Nom": "Pictet Clean Energy Transition P EUR Acc",
+        "Code ISIN": "LU0280435388",
+        "Type": "Actions",
+        "Poids (%)": 1.96
+      },
+      {
+        "Nom": "Magellan C",
+        "Code ISIN": "FR0000292278",
+        "Type": "Actions",
+        "Poids (%)": 1.96
+      },
+      {
+        "Nom": "Carmignac Emergents A EUR Acc",
+        "Code ISIN": "FR0010149302",
+        "Type": "Actions",
+        "Poids (%)": 1.96
+      },
+      {
+        "Nom": "Lazard Actions Emergentes RC EUR",
+        "Code ISIN": "FR0010380675",
+        "Type": "Actions",
+        "Poids (%)": 1.96
+      },
+      {
+        "Nom": "Eiffel Infrastructures Vertes C",
+        "Code ISIN": "FR001400BCG0",
+        "Type": "FCPR",
+        "Poids (%)": 1.96
+      },
+      {
+        "Nom": "FCPR Elevation Miriad Vie A",
+        "Code ISIN": "FR001400K5J1",
+        "Type": "FCPR",
+        "Poids (%)": 2.0
+      }
+    ]
+  },
+  {
+    "id": "roadshow_2026_cristalliance_evoluper",
+    "nom": "Roadshow 2026 - Cristalliance EvoluPER",
+    "description": "Supports ouverts de la sélection Roadshow 2026 (Slide 21) pour Cristalliance EvoluPER (APICIL PER — 48 fonds équipondérés, 11 exclus ; allocation Optimiz-Portfolio #1041154).",
+    "operations": [
+      "arbitrage",
+      "versement_complementaire",
+      "versement_programme",
+      "dynamisation_progressive"
+    ],
+    "fonds": [
+      {
+        "Nom": "Lazard Credit Fi SRI RVC EUR",
+        "Code ISIN": "FR0010752543",
+        "Type": "Obligataire",
+        "Poids (%)": 2.08
+      },
+      {
+        "Nom": "Keren Corporate C",
+        "Code ISIN": "FR0010697532",
+        "Type": "Obligataire",
+        "Poids (%)": 2.08
+      },
+      {
+        "Nom": "EdR SICAV Short Duration Credit A EUR",
+        "Code ISIN": "FR0013460920",
+        "Type": "Obligataire",
+        "Poids (%)": 2.08
+      },
+      {
+        "Nom": "Carmignac Pf Credit A EUR Acc",
+        "Code ISIN": "LU1623762843",
+        "Type": "Obligataire",
+        "Poids (%)": 2.08
+      },
+      {
+        "Nom": "R-co Conviction Credit Euro C EUR",
+        "Code ISIN": "FR0007008750",
+        "Type": "Obligataire",
+        "Poids (%)": 2.08
+      },
+      {
+        "Nom": "Carmignac Credit 2031 A EUR Acc",
+        "Code ISIN": "FR001400U4S3",
+        "Type": "Obligataire",
+        "Poids (%)": 2.08
+      },
+      {
+        "Nom": "EdR SICAV Millesima 2032 A EUR",
+        "Code ISIN": "FR00140120M2",
+        "Type": "Obligataire",
+        "Poids (%)": 2.08
+      },
+      {
+        "Nom": "IVO 2032 P",
+        "Code ISIN": "FR0014010ET5",
+        "Type": "Obligataire",
+        "Poids (%)": 2.08
+      },
+      {
+        "Nom": "Keren 2032 C",
+        "Code ISIN": "FR0014013NN3",
+        "Type": "Obligataire",
+        "Poids (%)": 2.08
+      },
+      {
+        "Nom": "Sunny US Corporate 2031 R",
+        "Code ISIN": "FR0014010TQ9",
+        "Type": "Obligataire",
+        "Poids (%)": 2.08
+      },
+      {
+        "Nom": "Epargne Pierre",
+        "Code ISIN": "QUA000006529",
+        "Type": "Immobilier",
+        "Poids (%)": 2.08
+      },
+      {
+        "Nom": "SCI Atream Euro Hospitality C",
+        "Code ISIN": "FR0013403599",
+        "Type": "Immobilier",
+        "Poids (%)": 2.08
+      },
+      {
+        "Nom": "Eleva Abs Return Europe Fd A2 EUR Acc",
+        "Code ISIN": "LU1920211973",
+        "Type": "Performance absolue",
+        "Poids (%)": 2.08
+      },
+      {
+        "Nom": "Eleva Absolute Return Dynamic A2 EUR acc",
+        "Code ISIN": "LU2719142965",
+        "Type": "Performance absolue",
+        "Poids (%)": 2.08
+      },
+      {
+        "Nom": "JPMF Europe Eq Abs Alpha A Perf Acc EUR",
+        "Code ISIN": "LU1001747408",
+        "Type": "Performance absolue",
+        "Poids (%)": 2.08
+      },
+      {
+        "Nom": "Pictet TR-Atlas P EUR Acc",
+        "Code ISIN": "LU1433232854",
+        "Type": "Performance absolue",
+        "Poids (%)": 2.08
+      },
+      {
+        "Nom": "Eleva Global Bonds Opportunit A2 EUR Acc",
+        "Code ISIN": "LU2168540636",
+        "Type": "Performance absolue",
+        "Poids (%)": 2.08
+      },
+      {
+        "Nom": "BDL Rempart C",
+        "Code ISIN": "FR0010174144",
+        "Type": "Performance absolue",
+        "Poids (%)": 2.08
+      },
+      {
+        "Nom": "Varenne Long Short A-EUR",
+        "Code ISIN": "LU2722194946",
+        "Type": "Performance absolue",
+        "Poids (%)": 2.08
+      },
+      {
+        "Nom": "Echiquier Absolute Return Credit A",
+        "Code ISIN": "FR001400Y4C3",
+        "Type": "Performance absolue",
+        "Poids (%)": 2.08
+      },
+      {
+        "Nom": "Helium Selection B-EUR",
+        "Code ISIN": "LU1112771503",
+        "Type": "Performance absolue",
+        "Poids (%)": 2.08
+      },
+      {
+        "Nom": "BDL Convictions C",
+        "Code ISIN": "FR0010651224",
+        "Type": "Actions",
+        "Poids (%)": 2.08
+      },
+      {
+        "Nom": "HMG Rendement D",
+        "Code ISIN": "FR0007495049",
+        "Type": "Allocation d'actifs",
+        "Poids (%)": 2.08
+      },
+      {
+        "Nom": "Varenne Global A EUR",
+        "Code ISIN": "LU2358389745",
+        "Type": "Allocation d'actifs",
+        "Poids (%)": 2.08
+      },
+      {
+        "Nom": "Varenne Valeur A EUR",
+        "Code ISIN": "LU2358392376",
+        "Type": "Allocation d'actifs",
+        "Poids (%)": 2.08
+      },
+      {
+        "Nom": "R-co OPAL Equilibre C EUR",
+        "Code ISIN": "FR0000981458",
+        "Type": "Allocation d'actifs",
+        "Poids (%)": 2.08
+      },
+      {
+        "Nom": "BDL Transitions Megatrends C",
+        "Code ISIN": "LU1988108350",
+        "Type": "Actions",
+        "Poids (%)": 2.08
+      },
+      {
+        "Nom": "Clartan Valeurs C",
+        "Code ISIN": "LU1100076550",
+        "Type": "Actions",
+        "Poids (%)": 2.08
+      },
+      {
+        "Nom": "DNCA Invest Eurose A EUR",
+        "Code ISIN": "LU0284394235",
+        "Type": "Allocation d'actifs",
+        "Poids (%)": 2.08
+      },
+      {
+        "Nom": "SICAV Echiquier World Equity Growth A",
+        "Code ISIN": "FR0010859769",
+        "Type": "Actions",
+        "Poids (%)": 2.08
+      },
+      {
+        "Nom": "Carmignac Patrimoine A EUR Acc",
+        "Code ISIN": "FR0010135103",
+        "Type": "Allocation d'actifs",
+        "Poids (%)": 2.08
+      },
+      {
+        "Nom": "EdR SICAV Global Resilience A EUR",
+        "Code ISIN": "FR001400RZ04",
+        "Type": "Actions",
+        "Poids (%)": 2.08
+      },
+      {
+        "Nom": "Echiquier Artificial Intelligence B",
+        "Code ISIN": "LU1819480192",
+        "Type": "Actions",
+        "Poids (%)": 2.08
+      },
+      {
+        "Nom": "Global Technology Fund A EUR Dist",
+        "Code ISIN": "LU0099574567",
+        "Type": "Actions",
+        "Poids (%)": 2.08
+      },
+      {
+        "Nom": "Pictet Robotics P EUR Acc",
+        "Code ISIN": "LU1279334210",
+        "Type": "Actions",
+        "Poids (%)": 2.08
+      },
+      {
+        "Nom": "Echiquier Space B",
+        "Code ISIN": "LU2466448532",
+        "Type": "Actions",
+        "Poids (%)": 2.08
+      },
+      {
+        "Nom": "EdR Fd Healthcare A EUR",
+        "Code ISIN": "LU1160356009",
+        "Type": "Actions",
+        "Poids (%)": 2.08
+      },
+      {
+        "Nom": "Pictet Biotech HP EUR Acc",
+        "Code ISIN": "LU0190161025",
+        "Type": "Actions",
+        "Poids (%)": 2.08
+      },
+      {
+        "Nom": "JPMF Global Healthcare A Acc EUR",
+        "Code ISIN": "LU0880062913",
+        "Type": "Actions",
+        "Poids (%)": 2.08
+      },
+      {
+        "Nom": "DNCA Invest Sustain Climate A EUR",
+        "Code ISIN": "LU2254337392",
+        "Type": "Actions",
+        "Poids (%)": 2.08
+      },
+      {
+        "Nom": "Mandarine Global Transition R",
+        "Code ISIN": "LU2257980289",
+        "Type": "Actions",
+        "Poids (%)": 2.08
+      },
+      {
+        "Nom": "BGF Sustainable Energy Fund A2 EUR",
+        "Code ISIN": "LU0171289902",
+        "Type": "Actions",
+        "Poids (%)": 2.08
+      },
+      {
+        "Nom": "CPR Invest Global Resources A EUR Acc",
+        "Code ISIN": "LU1989769036",
+        "Type": "Actions",
+        "Poids (%)": 2.08
+      },
+      {
+        "Nom": "Pictet Clean Energy Transition P EUR Acc",
+        "Code ISIN": "LU0280435388",
+        "Type": "Actions",
+        "Poids (%)": 2.08
+      },
+      {
+        "Nom": "Magellan C",
+        "Code ISIN": "FR0000292278",
+        "Type": "Actions",
+        "Poids (%)": 2.08
+      },
+      {
+        "Nom": "Carmignac Emergents A EUR Acc",
+        "Code ISIN": "FR0010149302",
+        "Type": "Actions",
+        "Poids (%)": 2.08
+      },
+      {
+        "Nom": "Lazard Actions Emergentes RC EUR",
+        "Code ISIN": "FR0010380675",
+        "Type": "Actions",
+        "Poids (%)": 2.08
+      },
+      {
+        "Nom": "FCPR Elevation Miriad Vie A",
+        "Code ISIN": "FR001400K5J1",
+        "Type": "FCPR",
+        "Poids (%)": 2.24
+      }
+    ]
+  }
+]

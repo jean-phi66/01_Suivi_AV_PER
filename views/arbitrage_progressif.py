@@ -11,6 +11,15 @@ from streamlit import session_state as ss
 from config import FONDS_CATALOGUE_FILE
 from data_loader import to_numeric_amount
 from docusign_autofill import launch_chrome_and_autofill_docusign_ipro1
+from fonds_modeles_utils import (
+    enforce_eligibility_on_allocation_df,
+    is_blocked_status_label,
+    render_model_list_picker,
+)
+from operations_ui import (
+    render_operation_contract_selector,
+    render_operation_header,
+)
 from proxeema_client import (
     create_suravenir_eform_envelope,
     fetch_suravenir_eform_context,
@@ -168,50 +177,32 @@ def _append_reinvest_support(state_key: str, nom: str, isin: str, typ: str = "OP
     return True, f"Support « {clean_nom or clean_isin} » ajouté aux supports cibles."
 
 
-st.title("⏳ Arbitrage progressif (Investissement progressif Suravenir)")
-st.caption(
-    "Simulez la mise en place d'un programme d'arbitrages progressifs d'un support d'attente vers vos "
-    "supports cibles et lancez le Formulaire E-Signature Suravenir (`IPRO1` / DocuSign)."
+render_operation_header(
+    "⏳ Arbitrage progressif",
+    "Programmez des arbitrages progressifs d'un support d'attente vers vos supports cibles et pré-remplissez le E-Formulaire Suravenir (IPRO1).",
 )
 
-df_contrats = ss.get("df_contrats", pd.DataFrame())
+# ---------------------------------------------------------------------------
+# 1. Client & Contrat
+# ---------------------------------------------------------------------------
+op_ctx = render_operation_contract_selector("arbprog")
+client_name = op_ctx["selected_client"]
+contrat_num = op_ctx["selected_contrat_num"]
+contrat_id_full = op_ctx["numero_contrat_proxeema"]
+contrat_label = op_ctx["contrat_nom"]
+enveloppe = op_ctx["enveloppe_nom"]
+partenaire = op_ctx["partenaire_nom"]
+valorisation_totale = op_ctx["valorisation_export"]
+is_suravenir = op_ctx["is_suravenir"]
 df_allocations = ss.get("df_allocations", pd.DataFrame())
-
-if df_contrats.empty:
-    st.warning("Aucune donnée de contrat chargée. Rendez-vous d'abord dans DONNEES → Ingestion.")
-    st.stop()
-
-df_contrat_selected = ss.get("df_contrat_selected", pd.DataFrame())
-if df_contrat_selected is None or df_contrat_selected.empty:
-    st.warning("Aucun contrat sélectionné dans la barre latérale (CLIENT).")
-    st.stop()
-
-contrat_row = df_contrat_selected.iloc[0]
-client_name = str(contrat_row.get("Titulaire(s)", "")).strip()
-contrat_num = str(contrat_row.get("N° de contrat", "")).strip()
-contrat_id_full = str(contrat_row.get("Identifiant du contrat", "")).strip()
-contrat_label = str(contrat_row.get("Contrat", "")).strip()
-enveloppe = str(contrat_row.get("Enveloppe", "")).strip()
-partenaire = str(contrat_row.get("Partenaire", "")).strip()
-valorisation_totale = float(contrat_row.get("Valorisation", 0.0) or 0.0)
-is_suravenir = "SURAVENIR" in partenaire.upper()
-
-st.info(
-    f"**Client :** {client_name}  |  **Contrat :** {contrat_label} ({enveloppe})  |  "
-    f"**N° :** `{contrat_id_full or contrat_num}`  |  **Partenaire :** {partenaire}  |  "
-    f"**Valorisation :** {_format_eur(valorisation_totale)}"
-)
-
-df_alloc_client = ss.get("df_allocations_client", pd.DataFrame())
-if df_alloc_client is None or df_alloc_client.empty:
-    df_alloc_client = df_allocations[df_allocations["Numéro contrat"].astype(str) == str(contrat_num)].copy()
+df_alloc_client = op_ctx["df_alloc_contract"]
 
 contract_lines = _build_contract_lines(df_alloc_client)
 if not contract_lines:
     st.warning("Ce contrat ne comporte aucune ligne valorisée dans les exports Proxeema.")
     st.stop()
 
-state_key = f"{client_name}::{contrat_num}"
+state_key = op_ctx["contract_key"]
 ss.setdefault("arbprog_reinvest_tables", {})
 ss.setdefault("arbprog_reinvest_ver", {})
 ss.setdefault("arbprog_eform_ctx", {})
@@ -220,9 +211,10 @@ ss.setdefault("arbprog_followups", {})
 ss.setdefault("arbprog_followup_urls", {})
 
 # ---------------------------------------------------------------------------
-# 1. Support source & Paramètres du programme
+# 2. Paramètres du programme
 # ---------------------------------------------------------------------------
-st.subheader("1. Support source & Paramètres du programme")
+st.divider()
+st.subheader("2. Paramètres du programme")
 
 operation_type = st.radio(
     "Type d'opération sur le contrat",
@@ -315,24 +307,42 @@ if state_key not in ss["arbprog_reinvest_tables"] or ss.get("arbprog_src_init_ke
     ss["arbprog_reinvest_ver"].setdefault(state_key, 0)
 
 st.divider()
-st.subheader("2. Supports cibles (Réinvestissement à chaque échéance)")
+st.subheader("3. Répartition cible")
 st.caption("Indiquez la répartition en % sur les supports cibles (la somme doit valoir **100 %**).")
 
-col_r1, col_r2, col_r3 = st.columns([1.2, 1.2, 1.6])
+applied_arbprog_ml = render_model_list_picker(
+    "dynamisation_progressive",
+    f"arbprog_ml_{state_key}",
+    ss["arbprog_reinvest_tables"][state_key],
+    pct_col="Réinvest (%)",
+    exclude_isins={source_isin} if source_isin else None,
+    exclude_names={source_name} if source_name else None,
+    contrat_label=contrat_label,
+)
+if applied_arbprog_ml is not None:
+    ss["arbprog_reinvest_tables"][state_key] = applied_arbprog_ml[0]
+    ss["arbprog_reinvest_ver"][state_key] = ss["arbprog_reinvest_ver"].get(state_key, 0) + 1
+    st.rerun()
+
+col_r1, col_r2, col_r3 = st.columns([1.1, 1.0, 1.1])
 with col_r1:
-    if st.button("⚖️ Équilibrer à 100 %", use_container_width=True, key=f"arbprog_eq_{state_key}"):
+    if st.button("🟰 Équipondérer", use_container_width=True, key=f"arbprog_eq_{state_key}"):
         df_tmp = ss["arbprog_reinvest_tables"][state_key].copy()
         if not df_tmp.empty:
+            open_mask = ~df_tmp["Statut"].map(is_blocked_status_label)
             pcts = pd.to_numeric(df_tmp["Réinvest (%)"], errors="coerce").fillna(0.0).clip(lower=0.0)
-            if pcts.sum() > 0:
-                df_tmp["Réinvest (%)"] = _normalize_pct_series(pcts.tolist())
-            else:
-                df_tmp["Réinvest (%)"] = _normalize_pct_series([1.0] * len(df_tmp))
+            active_mask = open_mask & (pcts > 0)
+            if active_mask.any():
+                df_tmp["Réinvest (%)"] = 0.0
+                df_tmp.loc[active_mask, "Réinvest (%)"] = _normalize_pct_series(pcts[active_mask].tolist())
+            elif open_mask.any():
+                df_tmp["Réinvest (%)"] = 0.0
+                df_tmp.loc[open_mask, "Réinvest (%)"] = _normalize_pct_series([1.0] * int(open_mask.sum()))
             ss["arbprog_reinvest_tables"][state_key] = df_tmp
             ss["arbprog_reinvest_ver"][state_key] = ss["arbprog_reinvest_ver"].get(state_key, 0) + 1
             st.rerun()
 with col_r2:
-    if st.button("🧹 Remettre à 0 %", use_container_width=True, key=f"arbprog_zero_{state_key}"):
+    if st.button("🔄 Tout à 0 %", use_container_width=True, key=f"arbprog_zero_{state_key}"):
         df_tmp = ss["arbprog_reinvest_tables"][state_key].copy()
         if not df_tmp.empty:
             df_tmp["Réinvest (%)"] = 0.0
@@ -340,10 +350,23 @@ with col_r2:
             ss["arbprog_reinvest_ver"][state_key] = ss["arbprog_reinvest_ver"].get(state_key, 0) + 1
             st.rerun()
 with col_r3:
-    if st.button("🔄 Réinitialiser supports du contrat", use_container_width=True, key=f"arbprog_reset_{state_key}"):
+    if st.button("↩️ Réinitialiser", use_container_width=True, key=f"arbprog_reset_{state_key}"):
         ss["arbprog_reinvest_tables"][state_key] = _build_initial_reinvest_df(contract_lines, source_isin, source_name)
         ss["arbprog_reinvest_ver"][state_key] = ss["arbprog_reinvest_ver"].get(state_key, 0) + 1
         st.rerun()
+
+blocked_flash_aprog = ss.pop(f"arbprog_blocked_flash_{state_key}", None)
+if blocked_flash_aprog:
+    st.warning(str(blocked_flash_aprog))
+
+df_ap_enforced, ap_blocked_info, ap_pre_blocked = enforce_eligibility_on_allocation_df(
+    ss["arbprog_reinvest_tables"][state_key],
+    contrat_label=contrat_label,
+    pct_col="Réinvest (%)",
+)
+if ap_pre_blocked:
+    ss["arbprog_reinvest_ver"][state_key] = ss["arbprog_reinvest_ver"].get(state_key, 0) + 1
+ss["arbprog_reinvest_tables"][state_key] = df_ap_enforced
 
 ed_ver = ss["arbprog_reinvest_ver"].get(state_key, 0)
 df_reinvest_edited = st.data_editor(
@@ -361,7 +384,26 @@ df_reinvest_edited = st.data_editor(
         "Statut": st.column_config.TextColumn(disabled=True),
     },
 )
+df_reinvest_edited, ap_blocked_post, ap_blocked_edit = enforce_eligibility_on_allocation_df(
+    df_reinvest_edited,
+    contrat_label=contrat_label,
+    pct_col="Réinvest (%)",
+)
+if ap_blocked_edit:
+    blocked_names = ", ".join(f"{b['Support']} ({b['statut_label']})" for b in ap_blocked_post if b["had_positive_pct"])
+    ss["arbprog_reinvest_tables"][state_key] = df_reinvest_edited.copy()
+    ss["arbprog_reinvest_ver"][state_key] = ss["arbprog_reinvest_ver"].get(state_key, 0) + 1
+    ss[f"arbprog_blocked_flash_{state_key}"] = (
+        f"🚫 Saisie bloquée et remise à 0 % sur support(s) fermé(s) ou indisponible(s) pour ce contrat : {blocked_names}."
+    )
+    st.rerun()
 ss["arbprog_reinvest_tables"][state_key] = df_reinvest_edited.copy()
+
+if ap_blocked_post:
+    blocked_list_str = ", ".join(f"{b['Support']} ({b['statut_label']})" for b in ap_blocked_post)
+    st.warning(
+        f"⚠️ Support(s) bloqué(s) à 0 % car fermé(s) ou indisponible(s) sur **{contrat_label}** : {blocked_list_str}."
+    )
 
 reinvest_pcts = pd.to_numeric(df_reinvest_edited["Réinvest (%)"], errors="coerce").fillna(0.0).clip(lower=0.0)
 total_reinvest_pct = round(float(reinvest_pcts.sum()), 2)
@@ -419,7 +461,7 @@ with st.expander("➕ Ajouter un support cible (catalogue, portefeuille ou Quant
         if st.button("🔍 Rechercher sur Quantalys", key=f"arbprog_q_btn_{state_key}"):
             creds_p = load_proxeema_credentials()
             if not creds_p["username"] or not creds_p["password"]:
-                st.error("Identifiants Proxeema / Quantalys requis dans DONNEES → Import Proxeema.")
+                st.error("Identifiants Proxeema / Quantalys requis dans DONNEES → Import données.")
             else:
                 try:
                     hits = search_quantalys_funds(creds_p["username"], creds_p["password"], q_query, max_results=20)
@@ -441,7 +483,7 @@ with st.expander("➕ Ajouter un support cible (catalogue, portefeuille ou Quant
                     st.warning(msg)
 
 # ---------------------------------------------------------------------------
-# 3. Simulation de l'échéancier et impact Avant / Après
+# 4. Simulation & Extranet
 # ---------------------------------------------------------------------------
 target_lines = []
 for idx, row in df_reinvest_edited.iterrows():
@@ -457,158 +499,162 @@ for idx, row in df_reinvest_edited.iterrows():
         )
 
 st.divider()
-st.subheader("3. Échéancier prévisionnel & Impact sur l'allocation")
+st.subheader("4. Simulation & Extranet")
 
-if not target_lines or abs(total_reinvest_pct - 100.0) > 0.05:
-    st.info("Renseignez au moins un support cible dont la somme vaut 100 % pour afficher la simulation complète.")
-else:
-    schedule_rows = []
-    remaining_src = source_encours
-    invested_by_target = {(t["Code ISIN"] or t["Support"]): 0.0 for t in target_lines}
+tab_sim, tab_eform, tab_suivi = st.tabs(
+    [
+        "📊 Simulation & Échéancier",
+        "🏦 E-Formulaire Suravenir (DocuSign)",
+        "📋 Suivi des demandes",
+    ]
+)
 
-    for n in range(1, nb_echeances + 1):
-        d_ech = _add_months(date_debut, step_months * (n - 1))
-        amt = round(min(montant_echeance, max(remaining_src, 0.0)), 2)
-        remaining_src = round(remaining_src - amt, 2)
-        row_s = {
-            "Échéance": n,
-            "Date": d_ech.strftime("%d/%m/%Y"),
-            "Montant arbitré (€)": amt,
-            "Solde source restant (€)": remaining_src,
+contract_ref_surav = contrat_id_full or contrat_num
+docusign_ready = (operation_type == "Suppression") or (bool(target_lines) and abs(total_reinvest_pct - 100.0) <= 0.05)
+effective_total_amt = round(min(total_programme, source_encours), 2)
+docusign_params = {
+    "operation_type": operation_type,
+    "montant_global": effective_total_amt,
+    "periodicite": periodicite,
+    "nb_arbitrages": nb_echeances,
+    "first_month": f"{date_debut.month:02d}",
+    "first_year": f"{date_debut.year:04d}",
+    "supports_depart": [
+        {
+            "nom": source_name,
+            "isin": source_isin,
+            "montant": effective_total_amt,
         }
+    ],
+    "supports_arrivee": [
+        {
+            "nom": t["Support"],
+            "isin": t["Code ISIN"],
+            "pourcentage": t["Pourcentage"],
+        }
+        for t in target_lines
+    ],
+}
+
+with tab_sim:
+    if not target_lines or abs(total_reinvest_pct - 100.0) > 0.05:
+        st.info("Renseignez au moins un support cible dont la somme vaut 100 % pour afficher la simulation complète.")
+    else:
+        schedule_rows = []
+        remaining_src = source_encours
+        invested_by_target = {(t["Code ISIN"] or t["Support"]): 0.0 for t in target_lines}
+
+        for n in range(1, nb_echeances + 1):
+            d_ech = _add_months(date_debut, step_months * (n - 1))
+            amt = round(min(montant_echeance, max(remaining_src, 0.0)), 2)
+            remaining_src = round(remaining_src - amt, 2)
+            row_s = {
+                "Échéance": n,
+                "Date": d_ech.strftime("%d/%m/%Y"),
+                "Montant arbitré (€)": amt,
+                "Solde source restant (€)": remaining_src,
+            }
+            for t in target_lines:
+                key_t = t["Code ISIN"] or t["Support"]
+                part_t = round(amt * t["Pourcentage"] / 100.0, 2)
+                invested_by_target[key_t] = round(invested_by_target[key_t] + part_t, 2)
+                row_s[f"→ {t['Support'][:26]} ({t['Pourcentage']:.0f}%)"] = part_t
+            schedule_rows.append(row_s)
+
+        total_real_arbitre = round(source_encours - remaining_src, 2)
+        by_key: dict[str, dict] = {}
+        for r in contract_lines:
+            k = r["Code ISIN"] or r["Support"]
+            by_key[k] = {
+                "Support": r["Support"],
+                "Code ISIN": r["Code ISIN"],
+                "Encours avant (€)": r["Encours"],
+                "Flux net (€)": 0.0,
+            }
+        src_k = source_isin or source_name
+        by_key[src_k]["Flux net (€)"] = round(by_key[src_k]["Flux net (€)"] - total_real_arbitre, 2)
         for t in target_lines:
-            key_t = t["Code ISIN"] or t["Support"]
-            part_t = round(amt * t["Pourcentage"] / 100.0, 2)
-            invested_by_target[key_t] = round(invested_by_target[key_t] + part_t, 2)
-            row_s[f"→ {t['Support'][:26]} ({t['Pourcentage']:.0f}%)"] = part_t
-        schedule_rows.append(row_s)
+            tk = t["Code ISIN"] or t["Support"]
+            add_val = invested_by_target.get(tk, 0.0)
+            if tk in by_key:
+                by_key[tk]["Flux net (€)"] = round(by_key[tk]["Flux net (€)"] + add_val, 2)
+            else:
+                by_key[tk] = {
+                    "Support": t["Support"],
+                    "Code ISIN": t["Code ISIN"],
+                    "Encours avant (€)": 0.0,
+                    "Flux net (€)": round(add_val, 2),
+                }
 
-    total_real_arbitre = round(source_encours - remaining_src, 2)
-    by_key: dict[str, dict] = {}
-    for r in contract_lines:
-        k = r["Code ISIN"] or r["Support"]
-        by_key[k] = {
-            "Support": r["Support"],
-            "Code ISIN": r["Code ISIN"],
-            "Encours avant (€)": r["Encours"],
-            "Flux net (€)": 0.0,
-        }
-    src_k = source_isin or source_name
-    by_key[src_k]["Flux net (€)"] = round(by_key[src_k]["Flux net (€)"] - total_real_arbitre, 2)
-    for t in target_lines:
-        tk = t["Code ISIN"] or t["Support"]
-        add_val = invested_by_target.get(tk, 0.0)
-        if tk in by_key:
-            by_key[tk]["Flux net (€)"] = round(by_key[tk]["Flux net (€)"] + add_val, 2)
-        else:
-            by_key[tk] = {
-                "Support": t["Support"],
-                "Code ISIN": t["Code ISIN"],
-                "Encours avant (€)": 0.0,
-                "Flux net (€)": round(add_val, 2),
-            }
+        tot_avant = round(sum(v["Encours avant (€)"] for v in by_key.values()), 2)
+        comp_rows = []
+        for v in by_key.values():
+            enc_ap = round(max(v["Encours avant (€)"] + v["Flux net (€)"], 0.0), 2)
+            p_av = (v["Encours avant (€)"] / tot_avant * 100.0) if tot_avant > 0 else 0.0
+            p_ap = (enc_ap / tot_avant * 100.0) if tot_avant > 0 else 0.0
+            comp_rows.append(
+                {
+                    "Support": v["Support"],
+                    "Code ISIN": v["Code ISIN"],
+                    "Encours avant (€)": v["Encours avant (€)"],
+                    "Poids avant (%)": round(p_av, 2),
+                    "Flux total programmé (€)": v["Flux net (€)"],
+                    "Encours après (€)": enc_ap,
+                    "Poids après (%)": round(p_ap, 2),
+                }
+            )
+        df_comp = pd.DataFrame(comp_rows).sort_values("Encours après (€)", ascending=False).reset_index(drop=True)
 
-    tot_avant = round(sum(v["Encours avant (€)"] for v in by_key.values()), 2)
-    comp_rows = []
-    for v in by_key.values():
-        enc_ap = round(max(v["Encours avant (€)"] + v["Flux net (€)"], 0.0), 2)
-        p_av = (v["Encours avant (€)"] / tot_avant * 100.0) if tot_avant > 0 else 0.0
-        p_ap = (enc_ap / tot_avant * 100.0) if tot_avant > 0 else 0.0
-        comp_rows.append(
-            {
-                "Support": v["Support"],
-                "Code ISIN": v["Code ISIN"],
-                "Encours avant (€)": v["Encours avant (€)"],
-                "Poids avant (%)": round(p_av, 2),
-                "Flux total programmé (€)": v["Flux net (€)"],
-                "Encours après (€)": enc_ap,
-                "Poids après (%)": round(p_ap, 2),
-            }
+        t_sched, t_alloc, t_recap = st.tabs(
+            ["📅 Échéancier prévisionnel", "📊 Allocation Avant / Après", "📋 Récapitulatif à reporter dans DocuSign"]
         )
-    df_comp = pd.DataFrame(comp_rows).sort_values("Encours après (€)", ascending=False).reset_index(drop=True)
+        with t_sched:
+            st.dataframe(pd.DataFrame(schedule_rows), use_container_width=True, hide_index=True)
 
-    t_sched, t_alloc, t_recap = st.tabs(
-        ["📅 Échéancier prévisionnel", "📊 Allocation Avant / Après", "📋 Récapitulatif à reporter dans DocuSign"]
-    )
-    with t_sched:
-        st.dataframe(pd.DataFrame(schedule_rows), use_container_width=True, hide_index=True)
+        with t_alloc:
+            st.dataframe(df_comp, use_container_width=True, hide_index=True)
+            fig = go.Figure(
+                data=[
+                    go.Bar(name="Avant (%)", x=df_comp["Support"], y=df_comp["Poids avant (%)"]),
+                    go.Bar(name="Après programme (%)", x=df_comp["Support"], y=df_comp["Poids après (%)"]),
+                ]
+            )
+            fig.update_layout(
+                barmode="group",
+                title="Comparaison de la pondération Avant / Après achèvement du programme",
+                yaxis_title="Poids (%)",
+                height=400,
+            )
+            st.plotly_chart(fig, use_container_width=True)
 
-    with t_alloc:
-        st.dataframe(df_comp, use_container_width=True, hide_index=True)
-        fig = go.Figure(
-            data=[
-                go.Bar(name="Avant (%)", x=df_comp["Support"], y=df_comp["Poids avant (%)"]),
-                go.Bar(name="Après programme (%)", x=df_comp["Support"], y=df_comp["Poids après (%)"]),
+        with t_recap:
+            recap_lines = [
+                f"Contrat : {contrat_label} ({enveloppe}) — N° {contrat_id_full or contrat_num}",
+                f"Titulaire : {client_name}",
+                "Option : Investissement progressif (Formulaire E-Signature Suravenir — IPRO1)",
+                f"Support source : {source_name} ({source_isin}) — Encours actuel : {_format_eur(source_encours)}",
+                f"Périodicité : {periodicite} | Montant par échéance : {_format_eur(montant_echeance)} | Durée : {nb_echeances} échéances",
+                f"1ère échéance souhaitée : {date_debut.strftime('%d/%m/%Y')} (Fin estimée : {date_fin.strftime('%d/%m/%Y')})",
+                f"Montant total programmé : {_format_eur(total_real_arbitre)}",
+                "Supports cibles :",
+                *[f"  - {t['Support']} ({t['Code ISIN']}) : {t['Pourcentage']:.2f} %" for t in target_lines],
             ]
-        )
-        fig.update_layout(
-            barmode="group",
-            title="Comparaison de la pondération Avant / Après achèvement du programme",
-            yaxis_title="Poids (%)",
-            height=400,
-        )
-        st.plotly_chart(fig, use_container_width=True)
+            st.code("\n".join(recap_lines), language="text")
 
-    with t_recap:
-        recap_lines = [
-            f"Contrat : {contrat_label} ({enveloppe}) — N° {contrat_id_full or contrat_num}",
-            f"Titulaire : {client_name}",
-            f"Option : Investissement progressif (Formulaire E-Signature Suravenir — IPRO1)",
-            f"Support source : {source_name} ({source_isin}) — Encours actuel : {_format_eur(source_encours)}",
-            f"Périodicité : {periodicite} | Montant par échéance : {_format_eur(montant_echeance)} | Durée : {nb_echeances} échéances",
-            f"1ère échéance souhaitée : {date_debut.strftime('%d/%m/%Y')} (Fin estimée : {date_fin.strftime('%d/%m/%Y')})",
-            f"Montant total programmé : {_format_eur(total_real_arbitre)}",
-            "Supports cibles :",
-            *[f"  - {t['Support']} ({t['Code ISIN']}) : {t['Pourcentage']:.2f} %" for t in target_lines],
-        ]
-        st.code("\n".join(recap_lines), language="text")
+surav_creds = load_suravenir_credentials() if is_suravenir else {}
+has_surav_creds = bool(surav_creds.get("username") and surav_creds.get("password"))
 
-# ---------------------------------------------------------------------------
-# 4. Formulaire E-Signature Suravenir (IPRO1)
-# ---------------------------------------------------------------------------
-st.divider()
-st.subheader("4. Mise en place sur Suravenir (Formulaire E-Signature — Investissement progressif)")
-
-if not is_suravenir:
-    st.info(f"Contrat partenaire « {partenaire} » : l'envoi au Formulaire E-Signature Suravenir est disponible uniquement pour les contrats Suravenir.")
-else:
-    surav_creds = load_suravenir_credentials()
-    has_surav_creds = bool(surav_creds.get("username") and surav_creds.get("password"))
-    if not has_surav_creds:
-        st.warning("Identifiants Oriadys Suravenir non configurés. Rendez-vous dans DONNEES → Import Proxeema pour les mémoriser.")
+with tab_eform:
+    if not is_suravenir:
+        st.info(f"Contrat partenaire « {partenaire} » : l'envoi au Formulaire E-Signature Suravenir est disponible uniquement pour les contrats Suravenir.")
+    elif not has_surav_creds:
+        st.warning("Identifiants Oriadys Suravenir non configurés. Rendez-vous dans DONNEES → Import données pour les mémoriser.")
     else:
         st.caption(
             "Le formulaire est généré dans Oriadys (`motifDemande: IPRO1`) puis pré-rempli automatiquement dans Chrome "
             "(Page 3 : type d'opération, montant global, périodicité, nombre d'échéances, 05/MM/AAAA ; "
             "Page 4 : support(s) de départ + supports cibles). Rien n'est signé ni envoyé automatiquement."
         )
-        contract_ref_surav = contrat_id_full or contrat_num
-
-        docusign_ready = (operation_type == "Suppression") or (bool(target_lines) and abs(total_reinvest_pct - 100.0) <= 0.05)
-        effective_total_amt = round(min(total_programme, source_encours), 2)
-        docusign_params = {
-            "operation_type": operation_type,
-            "montant_global": effective_total_amt,
-            "periodicite": periodicite,
-            "nb_arbitrages": nb_echeances,
-            "first_month": f"{date_debut.month:02d}",
-            "first_year": f"{date_debut.year:04d}",
-            "supports_depart": [
-                {
-                    "nom": source_name,
-                    "isin": source_isin,
-                    "montant": effective_total_amt,
-                }
-            ],
-            "supports_arrivee": [
-                {
-                    "nom": t["Support"],
-                    "isin": t["Code ISIN"],
-                    "pourcentage": t["Pourcentage"],
-                }
-                for t in target_lines
-            ],
-        }
 
         col_b1, col_b2, col_b3 = st.columns([1.0, 1.35, 1.15])
         with col_b1:
@@ -738,11 +784,12 @@ else:
                 "Tant que vous n'avez pas complété et signé le formulaire dans DocuSign, rien n'est transmis au client."
             )
 
-        # -------------------------------------------------------------------
-        # 5. Suivi des demandes E-Formulaire
-        # -------------------------------------------------------------------
-        st.divider()
-        st.subheader("5. Suivi des demandes E-Formulaire Suravenir")
+with tab_suivi:
+    if not is_suravenir:
+        st.info("Le suivi des demandes E-Formulaire est disponible uniquement pour les contrats Suravenir.")
+    elif not has_surav_creds:
+        st.warning("Identifiants Oriadys Suravenir non configurés. Rendez-vous dans DONNEES → Import données pour les mémoriser.")
+    else:
         col_f1, col_f2 = st.columns([1.4, 2.6])
         with col_f1:
             only_contract_fu = st.checkbox(
