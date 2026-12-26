@@ -40,12 +40,6 @@ for key in [
 if DEMO_MODE:
     st.warning("🎯 Mode de démonstration activé - Données fictives uniquement")
 
-assistant_local_page = st.Page(
-    page = 'views/assistant_local.py',
-    title = 'Assistant IA (RGPD)',
-    icon='🤖',
-)
-
 data_ingestion_page = st.Page(
     page = 'views/data_ingestion.py',
     title = 'Données',
@@ -180,7 +174,6 @@ test_page = st.Page(
 )
 
 nav_items = {
-    "ASSISTANT IA (LOCAL / HYBRIDE)": [assistant_local_page],
     "DONNEES": [data_ingestion_page, extranet_proxeema_page],
     "CLIENT": [client_page, composition_page, perfo_page, projection_page],
     "OPERATIONS": [
@@ -210,11 +203,7 @@ _reload_module_if_modified("fiche_conseil_arbitrage_ui")
 _reload_module_if_modified("fiche_conseil_vp_ui")
 _reload_module_if_modified("docusign_autofill")
 _reload_module_if_modified("analyse_liste_fonds_utils")
-_privacy_reloaded = _reload_module_if_modified("privacy_utils")
-_gateway_reloaded = _reload_module_if_modified("hybrid_privacy_gateway", force=_privacy_reloaded)
-_tools_reloaded = _reload_module_if_modified("suivi_local_tools", force=_privacy_reloaded)
-_reload_module_if_modified("local_llm_client", force=_tools_reloaded or _gateway_reloaded)
-_reload_module_if_modified("mcp_suivi_av_per", force=_tools_reloaded)
+_reload_module_if_modified("privacy_utils")
 
 pg = st.navigation(nav_items)
 pg.run()

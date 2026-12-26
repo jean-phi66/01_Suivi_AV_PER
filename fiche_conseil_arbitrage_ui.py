@@ -1,16 +1,11 @@
-"""Composant réutilisable de génération des Fiches Conseil Arbitrage (Assurance-Vie & PER)
-et d'extraction Gemini d'un tableau d'arbitrage PDF.
-"""
+"""Composant réutilisable de génération des Fiches Conseil Arbitrage (Assurance-Vie & PER)."""
 
 from __future__ import annotations
 
-import base64
 from io import BytesIO
 import json
 from pathlib import Path
 import re
-import urllib.error
-import urllib.request
 import zlib
 
 import PyPDF2
@@ -109,149 +104,6 @@ def _load_mandataire_defaults() -> dict:
         return data if isinstance(data, dict) else {}
     except (OSError, json.JSONDecodeError):
         return {}
-
-
-def call_gemini_extract_arbitrage(pdf_bytes: bytes, api_key: str, model_name: str = "gemini-2.5-flash") -> dict:
-    """Extrait les lignes de désinvestissement / investissement depuis un PDF via Gemini."""
-    prompt = (
-        "Extrais les donnees d'arbitrage de ce document. "
-        "Commence par extraire chaque ligne du tableau avec les colonnes : "
-        "'nom', 'isin', 'situation_actuelle', 'desinvestissement', 'investissement', 'situation_cible'. "
-        "Les pourcentages doivent etre des nombres reels (utilise null si la cellule est vide ou '-'). "
-        "Affiche uniquement un objet JSON avec une cle 'lignes' (liste d'objets). "
-        "Ensuite, pour construire les listes d'arbitrage : "
-        "- 'desinvestissements' = lignes avec desinvestissement non nul. "
-        "- 'investissements' = lignes avec investissement non nul. "
-        "Ne pas utiliser 'situation_actuelle' ni 'situation_cible' pour arbitrer."
-    )
-
-    body = {
-        "contents": [
-            {
-                "parts": [
-                    {"text": prompt},
-                    {
-                        "inline_data": {
-                            "mime_type": "application/pdf",
-                            "data": base64.b64encode(pdf_bytes).decode("ascii"),
-                        }
-                    },
-                ]
-            }
-        ],
-        "generationConfig": {
-            "temperature": 0,
-            "response_mime_type": "application/json",
-        },
-    }
-
-    url = (
-        "https://generativelanguage.googleapis.com/v1beta/models/"
-        + model_name
-        + ":generateContent?key="
-        + api_key
-    )
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(body).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-
-    try:
-        with urllib.request.urlopen(req, timeout=60) as resp:
-            raw = resp.read().decode("utf-8")
-    except urllib.error.HTTPError as exc:
-        raise RuntimeError(f"Erreur Gemini: {exc.code} {exc.reason}") from exc
-    except urllib.error.URLError as exc:
-        raise RuntimeError(f"Erreur Gemini: {exc.reason}") from exc
-
-    payload = json.loads(raw)
-    candidates = payload.get("candidates", [])
-    if not candidates:
-        raise RuntimeError("Aucune reponse Gemini.")
-    parts = candidates[0].get("content", {}).get("parts", [])
-    if not parts:
-        raise RuntimeError("Reponse Gemini invalide.")
-
-    text = parts[0].get("text", "")
-    if not text:
-        raise RuntimeError("Reponse Gemini vide.")
-
-    data = json.loads(text)
-    if "desinvestissements" in data and "investissements" in data:
-        return data
-
-    lignes = data.get("lignes", [])
-    desinvestissements = []
-    investissements = []
-    for row in lignes:
-        name = row.get("nom")
-        isin = row.get("isin")
-        des = row.get("desinvestissement")
-        inv = row.get("investissement")
-        if des not in (None, 0, "", "-"):
-            desinvestissements.append({"nom": name, "isin": isin, "pourcentage": float(des)})
-        if inv not in (None, 0, "", "-"):
-            investissements.append({"nom": name, "isin": isin, "pourcentage": float(inv)})
-
-    return {"desinvestissements": desinvestissements, "investissements": investissements}
-
-
-def list_gemini_models(api_key: str) -> list[str]:
-    """Liste les identifiants de modèles Gemini disponibles pour la clé API."""
-    url = "https://generativelanguage.googleapis.com/v1beta/models?key=" + api_key
-    req = urllib.request.Request(url, method="GET")
-    try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            raw = resp.read().decode("utf-8")
-    except urllib.error.HTTPError as exc:
-        raise RuntimeError(f"Erreur Gemini: {exc.code} {exc.reason}") from exc
-    except urllib.error.URLError as exc:
-        raise RuntimeError(f"Erreur Gemini: {exc.reason}") from exc
-
-    payload = json.loads(raw)
-    models = payload.get("models", [])
-    names = [m.get("name", "") for m in models if m.get("name")]
-    return [name.replace("models/", "") for name in names]
-
-
-def rows_from_gemini_extraction(data: dict, key: str, percent_col: str) -> list[dict]:
-    """Convertit un résultat d'extraction Gemini en lignes `[{Support, Code ISIN, <percent_col>}]`."""
-    rows: list[dict] = []
-    items = (data or {}).get(key, []) or []
-    if items:
-        key_name = "desinvestissement" if "Desinvest" in percent_col else "investissement"
-        for item in items:
-            pct = item.get("pourcentage")
-            if pct is None:
-                pct = item.get(key_name)
-            if pct is None:
-                continue
-            rows.append(
-                {
-                    "Support": (item.get("nom") or "").strip(),
-                    "Code ISIN": (item.get("isin") or "").strip().upper(),
-                    percent_col: float(pct),
-                }
-            )
-        return rows
-
-    lignes = (data or {}).get("lignes", []) or []
-    if lignes:
-        key_name = "desinvestissement" if "Desinvest" in percent_col else "investissement"
-        for row in lignes:
-            pct = row.get(key_name)
-            if pct in (None, 0, "", "-"):
-                continue
-            rows.append(
-                {
-                    "Support": (row.get("nom") or "").strip(),
-                    "Code ISIN": (row.get("isin") or "").strip().upper(),
-                    percent_col: float(pct),
-                }
-            )
-    return rows
 
 
 def _load_pdf_choice_options(template_path: Path, field_name: str) -> list[tuple[str, str]]:

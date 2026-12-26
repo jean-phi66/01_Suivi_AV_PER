@@ -1,4 +1,4 @@
-param(
+﻿param(
     [string]$Version = "",
     [string]$ReleaseNotes = ""
 )
@@ -86,6 +86,8 @@ New-Item -ItemType Directory -Force -Path $StageStreamlit | Out-Null
 Copy-Item -Path (Join-Path $RepoRoot ".streamlit\config.toml") -Destination $StageStreamlit -Force
 
 Copy-Item -Path (Join-Path $RepoRoot "defaults") -Destination (Join-Path $StageApp "defaults") -Recurse -Force
+$StageAnonymizeVault = Join-Path $StageApp "defaults\anonymize_vault.json"
+if (Test-Path $StageAnonymizeVault) { Remove-Item -Force $StageAnonymizeVault }
 
 $StagePdfAv = Join-Path $StageApp "pdf\AV"
 $StagePdfPer = Join-Path $StageApp "pdf\PER"
