@@ -38,7 +38,7 @@ def _read_version() -> str:
         txt = vf.read_text(encoding="utf-8").strip()
         if txt:
             return txt
-    return "1.0.0"
+    return "1.1.1"
 
 
 class UserGuidePDF(FPDF):
@@ -502,7 +502,7 @@ def build_pdf(output_path: Path) -> None:
         "1",
         "Lancer l'installeur depuis le dossier Google Drive partagé",
         [
-            "Ouvrez le dossier Google Drive partagé du cabinet (https://drive.google.com/drive/folders/1X2fzSREHIQdqcvFUPD7TW5p1ZgqR0nw4) et téléchargez Setup_Suivi_AV_PER_v1.1.0.exe.",
+            f"Ouvrez le dossier Google Drive partagé du cabinet (https://drive.google.com/drive/folders/1X2fzSREHIQdqcvFUPD7TW5p1ZgqR0nw4) et téléchargez Setup_Suivi_AV_PER_v{version}.exe.",
             "Double-cliquez sur l'installeur. Si l'écran bleu Windows SmartScreen apparaît (« Windows a protégé votre ordinateur »), cliquez sur Informations complémentaires puis sur Exécuter quand même.",
         ],
     )
@@ -519,7 +519,7 @@ def build_pdf(output_path: Path) -> None:
         "Ouvrir l'application via les raccourcis créés",
         [
             "Bureau Windows : double-cliquez sur Suivi AV-PER pour lancer l'application dans une fenêtre dédiée (sans console noire).",
-            "Menu Démarrer -> Suivi AV-PER : donne également accès à Suivi AV-PER (Mode Démo) (données fictives), Ouvrir le dossier des données et Désinstaller Suivi AV-PER.",
+            "Menu Démarrer -> Suivi AV-PER : accès également à Mode Démo, Ouvrir le dossier des données, Mode d'emploi Suivi AV-PER (PDF) et Désinstaller.",
         ],
     )
 

@@ -1,4 +1,4 @@
-param(
+﻿param(
     [string]$Version = "",
     [string]$ReleaseNotes = ""
 )
@@ -76,6 +76,8 @@ Get-ChildItem -Path $RepoRoot -Filter "*.py" -File | Where-Object { $_.Name -not
 }
 Copy-Item -Path (Join-Path $RepoRoot "VERSION") -Destination $StageApp -Force
 Copy-Item -Path (Join-Path $RepoRoot "Calibri*.ttf") -Destination $StageApp -Force
+$UserGuidePdf = Join-Path $RepoRoot "Mode_Emploi_Suivi_AV_PER.pdf"
+if (Test-Path $UserGuidePdf) { Copy-Item -Path $UserGuidePdf -Destination $StageApp -Force }
 
 $StageViews = Join-Path $StageApp "views"
 New-Item -ItemType Directory -Force -Path $StageViews | Out-Null
