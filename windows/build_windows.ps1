@@ -13,7 +13,7 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
     if (Test-Path $VersionFile) {
         $Version = (Get-Content $VersionFile -Raw -Encoding UTF8).Trim()
     } else {
-        $Version = "1.0.0"
+        $Version = "1.1.0"
     }
 }
 $Version = $Version.TrimStart("v", "V")

@@ -38,7 +38,7 @@ def _read_version() -> str:
         txt = vf.read_text(encoding="utf-8").strip()
         if txt:
             return txt
-    return "1.0.0"
+    return "1.1.0"
 
 
 class UserGuidePDF(FPDF):
