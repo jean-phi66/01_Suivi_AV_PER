@@ -369,8 +369,8 @@ def build_pdf(output_path: Path) -> None:
     pdf.multi_cell(
         w - 38,
         5.2,
-        "Installation sur PC Windows, récupération des données Proxeema & Suravenir, "
-        "et préparation complète d'un versement complémentaire.",
+        "Installation sur PC Windows, imports Proxeema / Suravenir / APICIL, listes de fonds types, "
+        "bilans PPTX/PDF A4 et préparation des opérations (versements & arbitrages).",
     )
 
     # Pastille version
@@ -391,16 +391,16 @@ def build_pdf(output_path: Path) -> None:
     box_h = 34.0
     cards = [
         (
-            "1. Installer & Paramétrer",
-            "Installer Setup_Suivi_AV_PER.exe sur Windows, renseigner votre identité conseiller et le dossier des mises à jour.",
+            "1. Installer & Mettre à jour",
+            "Installer Setup_Suivi_AV_PER.exe sur Windows, renseigner votre identité conseiller et vérifier les mises à jour (Google Drive pré-configuré).",
         ),
         (
-            "2. Importer les contrats",
-            "Mémoriser vos accès Proxeema et Suravenir, puis importer exports CSV, éditions PDF et intérêts fonds euros.",
+            "2. Importer & Analyser",
+            "Mémoriser vos accès Proxeema, Suravenir et APICIL, puis importer contrats, PDF, intérêts fonds € et générer vos bilans PPTX/PDF A4.",
         ),
         (
-            "3. Versement complémentaire",
-            "Simuler la ventilation, générer l'Annexe PDF (Optimiz-Portfolio) et préparer l'opération en attente sur Oriadys.",
+            "3. Opérations & Listes types",
+            "Appliquer vos paniers modèles, générer Annexes / Fiches Conseil PDF et préparer versements ou arbitrages en attente extranet.",
         ),
     ]
     for idx, (ctitle, cdesc) in enumerate(cards):
@@ -438,22 +438,27 @@ def build_pdf(output_path: Path) -> None:
         [
             "Partie 1",
             "Installer et configurer l'application sur PC Windows",
-            "Prérequis, installation, SmartScreen, séparation des données, identité conseiller et mises à jour.",
+            "Prérequis, installation, SmartScreen, séparation des données, identité conseiller et mises à jour Google Drive.",
         ],
         [
             "Partie 2",
-            "Récupérer les données des contrats (Proxeema & Suravenir)",
-            "Coffre chiffré des identifiants, exports Contrats / Situations, éditions PDF Oriadys et intérêts fonds €.",
+            "Récupérer les données des contrats (Proxeema, Suravenir & APICIL)",
+            "Coffre chiffré des identifiants, exports Contrats / Situations, éditions PDF Oriadys, intérêts fonds € et opérations APICIL.",
         ],
         [
             "Partie 3",
             "Versement complémentaire : Annexe & Extranet Suravenir",
-            "Synchronisation Optimiz-Portfolio, répartition 100 %, Annexe Fiche Conseil PDF et mise en attente Oriadys.",
+            "Synchronisation Optimiz-Portfolio, listes types, répartition 100 %, Annexe Fiche Conseil PDF et mise en attente Oriadys.",
         ],
         [
             "Partie 4",
+            "Nouveautés v1.1.0 : VP, Arbitrages, Listes types & Bilans PDF",
+            "Versements programmés, arbitrages ponctuels/progressifs (IPRO1), paniers modèles, éligibilité et bilans PDF A4 portrait.",
+        ],
+        [
+            "Partie 5",
             "Checklist express et dépannage rapide",
-            "Solutions aux blocages courants (SmartScreen, erreur Proxeema, supports fermés, journaux).",
+            "Solutions aux blocages courants (SmartScreen, accès Proxeema, 2FA OTP APICIL, supports fermés, journaux).",
         ],
     ]
     pdf.styled_table(["Section", "Thème", "Contenu couvert"], toc_rows, [22, 68, w - 90])
@@ -495,10 +500,10 @@ def build_pdf(output_path: Path) -> None:
     pdf.subheading("1.2 Étapes d'installation")
     pdf.step_item(
         "1",
-        "Lancer l'installeur depuis le dossier partagé",
+        "Lancer l'installeur depuis le dossier Google Drive partagé",
         [
-            "Ouvrez le dossier partagé du cabinet (OneDrive / SharePoint) et double-cliquez sur le fichier Setup_Suivi_AV_PER_vX.Y.Z.exe.",
-            "Si l'écran bleu Windows SmartScreen apparaît (« Windows a protégé votre ordinateur »), cliquez sur Informations complémentaires puis sur Exécuter quand même.",
+            "Ouvrez le dossier Google Drive partagé du cabinet (https://drive.google.com/drive/folders/1X2fzSREHIQdqcvFUPD7TW5p1ZgqR0nw4) et téléchargez Setup_Suivi_AV_PER_v1.1.0.exe.",
+            "Double-cliquez sur l'installeur. Si l'écran bleu Windows SmartScreen apparaît (« Windows a protégé votre ordinateur »), cliquez sur Informations complémentaires puis sur Exécuter quand même.",
         ],
     )
     pdf.step_item(
@@ -529,12 +534,11 @@ def build_pdf(output_path: Path) -> None:
     pdf.subheading("1.3 Premier paramétrage et gestion des mises à jour")
     pdf.step_item(
         "4",
-        "Renseigner l'identité du conseiller et le dossier des mises à jour",
+        "Renseigner l'identité du conseiller et la source des mises à jour",
         [
-            "Dans le menu de gauche de l'application, ouvrez PARAMETRES -> Application & Mises à jour.",
-            "Section 2 — Identité du conseiller : saisissez votre Prénom, Nom et Raison sociale / Cabinet, puis cliquez sur Enregistrer l'identité du conseiller (utilisé automatiquement dans vos rapports PDF/PowerPoint et fiches conseil).",
-            "Section 3 — Mises à jour : collez le chemin local du dossier partagé OneDrive/SharePoint contenant les installeurs, puis cliquez sur Enregistrer ce dossier.",
-            "Astuce : le bouton Ouvrir le dossier des données en haut de cette page ouvre directement Documents\\Suivi_AV_PER_Donnees\\00_Exports dans l'Explorateur Windows.",
+            "Ouvrez PARAMETRES -> Application & Mises à jour, puis enregistrez votre Prénom, Nom et Cabinet (Section 2).",
+            "Section 3 — Mises à jour : le dossier Google Drive (https://drive.google.com/drive/folders/1X2fzSREHIQdqcvFUPD7TW5p1ZgqR0nw4) est pré-configuré (un dossier local synchronisé reste compatible).",
+            "Le bouton Ouvrir le dossier des données ouvre directement Documents\\Suivi_AV_PER_Donnees\\00_Exports.",
         ],
     )
     pdf.step_item(
@@ -549,16 +553,16 @@ def build_pdf(output_path: Path) -> None:
     # =========================================================================
     # PARTIE 2 : IMPORT PROXEEMA & SURAVENIR
     # =========================================================================
-    pdf.current_section = "Partie 2 — Récupérer les informations des contrats (Proxeema & Suravenir)"
+    pdf.current_section = "Partie 2 — Récupérer les informations des contrats (Proxeema, Suravenir & APICIL)"
     pdf.add_page()
     pdf.section_banner(
         "2",
-        "Récupérer les informations des contrats (Proxeema & Suravenir)",
-        "Alimentation automatique des contrats, situations détaillées, éditions PDF et intérêts fonds euros.",
+        "Récupérer les informations des contrats (Proxeema, Suravenir & APICIL)",
+        "Alimentation automatique des contrats, situations détaillées, éditions PDF, intérêts fonds € et opérations APICIL.",
     )
 
     pdf.paragraph(
-        "Toutes les opérations d'import s'effectuent depuis le menu de gauche : DONNEES -> Import Proxeema."
+        "Toutes les opérations d'import s'effectuent depuis le menu de gauche : DONNEES -> Import données."
     )
 
     pdf.subheading("2.1 Enregistrer vos identifiants dans le coffre local chiffré")
@@ -566,16 +570,16 @@ def build_pdf(output_path: Path) -> None:
         "1",
         "Mémoriser d'abord vos identifiants Proxeema (Finzzle / Prodemial)",
         [
-            "Tout en haut de la page Import Proxeema, dans l'encadré Identifiants Proxeema (Finzzle / Prodemial), saisissez votre adresse email et votre mot de passe.",
+            "Tout en haut de la page Import données, dans l'encadré Identifiants Proxeema (Finzzle / Prodemial), saisissez votre adresse email et votre mot de passe.",
             "Cliquez sur Mémoriser les identifiants : un bandeau vert confirme que vos accès sont enregistrés dans le coffre chiffré local.",
         ],
     )
     pdf.step_item(
         "2",
-        "Mémoriser ensuite vos identifiants Oriadys Suravenir",
+        "Mémoriser ensuite vos identifiants Oriadys Suravenir et APICIL",
         [
-            "Descendez à la section Extranet Oriadys Suravenir (oriadys.suravenir.fr).",
-            "Saisissez votre Identifiant Oriadys Suravenir et votre Mot de passe Oriadys Suravenir, puis cliquez sur Mémoriser les identifiants Suravenir.",
+            "Dans la section Extranet Oriadys Suravenir (oriadys.suravenir.fr), saisissez votre Identifiant et votre Mot de passe, puis cliquez sur Mémoriser les identifiants Suravenir.",
+            "Dans la section APICIL, mémorisez également vos accès extranet si vous gérez des contrats APICIL : une validation ponctuelle par code de sécurité 2FA (OTP reçu par e-mail ou SMS) vous sera demandée lors de la synchronisation ou de la préparation d'une opération.",
         ],
     )
 
@@ -603,7 +607,7 @@ def build_pdf(output_path: Path) -> None:
         "Deux boutons sont proposés dans la section Extranet Oriadys Suravenir selon votre besoin :"
     )
     pdf.styled_table(
-        ["Bouton dans Import Proxeema", "Usage recommandé", "Données mises à jour"],
+        ["Bouton dans Import données", "Usage recommandé", "Données mises à jour"],
         [
             [
                 "Récupérer les éditions de situation de tous les contrats Suravenir (PDF + intérêts fonds €)",
@@ -668,7 +672,7 @@ def build_pdf(output_path: Path) -> None:
         "Ventiler le versement sur les supports (total obligatoire = 100,00 %)",
         [
             "Si vous souhaitez investir sur un nouveau fonds absent du contrat, ouvrez Ajouter un nouveau support à l'allocation du versement (4 onglets : Catalogue des fonds, Supports du portefeuille global, Recherche Quantalys en direct ou Saisie manuelle).",
-            "Saisissez les pourcentages dans la colonne Versement (%) du tableau, ou utilisez les boutons rapides : Prorata du contrat, Équipondérer, Tout à 0 % ou Réinitialiser supports.",
+            "Saisissez les pourcentages dans la colonne Versement (%) du tableau, utilisez les boutons rapides (Prorata du contrat, Équipondérer, Tout à 0 %, Réinitialiser supports), ou appliquez directement une liste de fonds type enregistrée (cf. Partie 4.3).",
             "Le bandeau passe au vert (« Répartition valide : total investi = 100,00 % ») dès que la somme vaut 100 % et qu'aucun support Fermé n'est sélectionné.",
             "Contrôlez l'impact dans l'encadré Aperçu Avant / Après versement (simulation locale) (tableau des poids et graphique comparatif).",
         ],
@@ -718,31 +722,98 @@ def build_pdf(output_path: Path) -> None:
     )
 
     # =========================================================================
-    # PARTIE 4 : CHECKLIST & DEPANNAGE
+    # PARTIE 4 : NOUVEAUTES V1.1.0
     # =========================================================================
-    pdf.current_section = "Partie 4 — Checklist express & Dépannage rapide"
+    pdf.current_section = "Partie 4 — Nouveautés v1.1.0 : VP, Arbitrages, Listes types & Bilans PDF"
     pdf.add_page()
     pdf.section_banner(
         "4",
+        "Nouveautés v1.1.0 : VP, Arbitrages, Listes types & Bilans PDF",
+        "Parcours étendu Suravenir & APICIL, Fiches Conseil PDF intégrées, allocations modèles et rapports PDF A4 portrait.",
+    )
+
+    pdf.subheading("4.1 Versement programmé (Suravenir & APICIL)")
+    pdf.paragraph(
+        "Ouvrez OPERATIONS -> Versement programmé pour créer, modifier ou suspendre un versement périodique "
+        "(mensuel, trimestriel, semestriel ou annuel) sur les contrats Suravenir et APICIL."
+    )
+    pdf.styled_table(
+        ["Fonctionnalité", "Détail"],
+        [
+            ["Ventilation & listes types", "Répartition manuelle, au prorata du contrat ou depuis une liste de fonds type enregistrée."],
+            ["Fiche Conseil VP PDF", "Génération locale immédiate de la Fiche Conseil Assurance-Vie Versements Programmés (aucune Annexe Quantalys requise sur un VP)."],
+            ["Contrôle & mise en attente", "Vérification à blanc puis enregistrement en attente sur Suravenir (MISE_EN_ATTENTE) ou APICIL (brouillon à signer, sans envoi automatique au client)."],
+        ],
+        [48, w - 48],
+    )
+
+    pdf.subheading("4.2 Arbitrages ponctuels & dynamisation progressive (IPRO1)")
+    pdf.paragraph(
+        "Deux vues dédiées dans le menu OPERATIONS couvrent l'ensemble de vos arbitrages :"
+    )
+    pdf.styled_table(
+        ["Menu", "Opérations disponibles"],
+        [
+            [
+                "OPERATIONS -> Arbitrage",
+                "Simulation désinvestissement / réinvestissement (libre ou via liste de fonds type), Annexe Quantalys Optimiz-Portfolio, "
+                "Fiche Conseil Arbitrage PDF intégrée, puis contrôle et mise en attente sur Suravenir ou APICIL.",
+            ],
+            [
+                "OPERATIONS -> Arbitrage progressif",
+                "Paramétrage d'une dynamisation progressive Suravenir (IPRO1 : support source, montant par échéance, périodicité, allocation cible) "
+                "et préparation du formulaire DocuSign IPRO1 sans envoi automatique.",
+            ],
+        ],
+        [52, w - 52],
+    )
+
+    pdf.subheading("4.3 Listes de fonds types & vérification d'éligibilité")
+    pdf.paragraph(
+        "Centralisez vos paniers modèles réutilisables dans PARAMETRES -> Listes de fonds types et analysez-les via "
+        "PARAMETRES -> Analyse listes types :"
+    )
+    pdf.styled_table(
+        ["Action", "Bénéfice"],
+        [
+            ["Créer / modifier vos listes types", "Associez chaque panier aux opérations concernées (versement complémentaire, VP, arbitrage, dynamisation progressive) et répartissez en un clic."],
+            ["Contrôle d'éligibilité Optimiz-Portfolio", "Vérifie la disponibilité et les fermetures de chaque support par contrat et signale tout fonds bloqué avant l'opération."],
+        ],
+        [58, w - 58],
+    )
+
+    pdf.subheading("4.4 Bilans PowerPoint & Rapports PDF A4 portrait")
+    pdf.paragraph(
+        "Depuis Reporting -> Bilans (PPTX / PDF), exportez au choix un bilan PowerPoint (.pptx), un rapport PDF A4 portrait (.pdf), "
+        "ou les deux formats — pour un contrat unique ou en lot multi-contrats (archive .zip générée automatiquement)."
+    )
+
+    # =========================================================================
+    # PARTIE 5 : CHECKLIST & DEPANNAGE
+    # =========================================================================
+    pdf.current_section = "Partie 5 — Checklist express & Dépannage rapide"
+    pdf.add_page()
+    pdf.section_banner(
+        "5",
         "Checklist express & Dépannage rapide",
         "Points de contrôle avant chaque opération et résolution des messages les plus fréquents.",
     )
 
-    pdf.subheading("4.1 Checklist express d'un versement complémentaire")
+    pdf.subheading("5.1 Checklist express d'un versement complémentaire")
     pdf.styled_table(
         ["Ordre", "Action", "Menu / Bouton"],
         [
-            ["1", "Mettre à jour les contrats si nécessaire", "DONNEES -> Import Proxeema -> Récupérer les derniers exports"],
+            ["1", "Mettre à jour les contrats si nécessaire", "DONNEES -> Import données -> Récupérer les derniers exports"],
             ["2", "Recharger les données dans l'application", "DONNEES -> Données"],
             ["3", "Sélectionner client/contrat et synchroniser", "OPERATIONS -> Versement complémentaire -> Lire l'allocation depuis Optimiz-Portfolio"],
-            ["4", "Saisir montant, frais et ventiler à 100 %", "Tableau Versement (%) (aucun support Fermé)"],
+            ["4", "Saisir montant, frais et ventiler à 100 %", "Tableau Versement (%) ou liste type (aucun support Fermé)"],
             ["5", "Générer l'Annexe à la fiche conseil", "Projeter sur Optimiz-Portfolio et générer l'Annexe à la fiche conseil"],
             ["6", "Charger IBAN/règles et mettre en attente Oriadys", "Charger les paramètres Suravenir -> Préparer et sauvegarder pour plus tard"],
         ],
         [15, 72, w - 87],
     )
 
-    pdf.subheading("4.2 Dépannage rapide (FAQ)")
+    pdf.subheading("5.2 Dépannage rapide (FAQ)")
     faq_rows = [
         [
             "Alerte bleue Windows SmartScreen au lancement de Setup.exe",
@@ -750,7 +821,11 @@ def build_pdf(output_path: Path) -> None:
         ],
         [
             "Erreur « Identifiants Proxeema requis » lors de l'import Suravenir",
-            "Renseignez et mémorisez d'abord l'encadré Identifiants Proxeema tout en haut de Import Proxeema avant de lancer la récupération Suravenir.",
+            "Renseignez et mémorisez d'abord l'encadré Identifiants Proxeema tout en haut de Import données avant de lancer la récupération Suravenir.",
+        ],
+        [
+            "Un code de sécurité 2FA (OTP) APICIL est demandé",
+            "Saisissez le code à usage unique reçu par e-mail ou SMS pour valider la session extranet APICIL. Il n'est jamais conservé en clair sur le poste.",
         ],
         [
             "Le bouton de génération de l'Annexe ou de sauvegarde Suravenir est grisé",
@@ -758,7 +833,7 @@ def build_pdf(output_path: Path) -> None:
         ],
         [
             "Aucune mise à jour détectée dans Application & Mises à jour",
-            "Vérifiez que le dossier partagé OneDrive/SharePoint est bien synchronisé localement et contient Setup_Suivi_AV_PER_vX.Y.Z.exe et latest.json.",
+            "Vérifiez que le dossier Google Drive partagé est accessible (« Tous les utilisateurs disposant du lien — Lecteur ») ou que votre dossier local synchronisé contient Setup_Suivi_AV_PER_vX.Y.Z.exe et latest.json.",
         ],
         [
             "L'application ne démarre pas ou affiche une erreur technique",
