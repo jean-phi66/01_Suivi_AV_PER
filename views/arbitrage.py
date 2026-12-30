@@ -235,6 +235,26 @@ if contract_key not in ss["arb_divest_tables"]:
 if contract_key not in ss["arb_reinvest_tables"]:
     ss["arb_reinvest_tables"][contract_key] = _build_empty_reinvest_df()
 
+# Application automatique d'une proposition IA envoyée depuis CLIENT → Analyse IA & Arbitrage
+from contract_ai_advisor import apply_proposal_to_arbitrage_state
+from data_loader import normalize_contract_number as _norm_ctr_fn
+
+_norm_ctr_arb = str(_norm_ctr_fn(pd.Series([selected_contrat_num])).iloc[0]).strip()
+_pending_ai_map = ss.get("ai_pending_arbitrage_apply") or {}
+if _norm_ctr_arb and _norm_ctr_arb in _pending_ai_map:
+    _pending_entry = _pending_ai_map.pop(_norm_ctr_arb)
+    _ok_ai, _msg_ai = apply_proposal_to_arbitrage_state(
+        ss,
+        contract_key,
+        _pending_entry.get("proposal") or {},
+        df_alloc_contract,
+        contrat_nom=_pending_entry.get("contrat_nom") or contrat_nom,
+    )
+    if _ok_ai:
+        st.success(f"✨ {_msg_ai}")
+    else:
+        st.warning(_msg_ai)
+
 saved_creds = load_proxeema_credentials()
 manual_username, manual_password = render_credentials_fallback(
     "Proxeema / Quantalys", "arb_prox", saved_creds, expanded=False

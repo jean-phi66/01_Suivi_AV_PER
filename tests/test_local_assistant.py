@@ -671,7 +671,7 @@ class TestMcpStdioServer(unittest.TestCase):
         instructions = by_id[1]["result"].get("instructions") or ""
         self.assertIn("suivi_clients", instructions)
         self.assertIn("suivi_contrats_par_fonds", instructions)
-        self.assertEqual(len(by_id[2]["result"]["tools"]), 18)
+        self.assertEqual(len(by_id[2]["result"]["tools"]), 19)
         self.assertEqual(len(by_id[2]["result"]["tools"]), len(suivi_local_tools.TOOL_SPECS))
 
         clients_res = by_id[3]["result"]
@@ -829,6 +829,65 @@ class TestMcpStdioServer(unittest.TestCase):
 
 
 class TestGeminiHybridMode(unittest.TestCase):
+    def test_gemini_model_filter_excludes_non_chat_models(self) -> None:
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.raise_for_status.return_value = None
+        mock_resp.json.return_value = {
+            "models": [
+                {"name": "models/gemini-3.5-transcribe", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-2.5-flash-image", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-live-1", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-4-live-translate", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-omni-1.2-flash", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-embedding-001", "supportedGenerationMethods": ["embedContent"]},
+                {"name": "models/gemini-2.5-pro", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-2.5-flash", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-3.8-flash", "supportedGenerationMethods": ["generateContent"]},
+            ]
+        }
+        with patch("local_llm_client.requests.get", return_value=mock_resp):
+            info = local_llm_client.check_gemini_hybrid_health(api_key="FAKE_KEY")
+        self.assertTrue(info["ok"])
+        models = info["models"]
+        for excluded in (
+            "gemini-3.5-transcribe",
+            "gemini-2.5-flash-image",
+            "gemini-live-1",
+            "gemini-4-live-translate",
+            "gemini-omni-1.2-flash",
+            "gemini-embedding-001",
+        ):
+            self.assertNotIn(excluded, models)
+        self.assertEqual(models[0], "gemini-2.5-flash")
+        self.assertEqual(info["recommended"], "gemini-2.5-flash")
+        self.assertIn("gemini-2.5-pro", models)
+        self.assertIn("gemini-3.8-flash", models)
+
+    def test_probe_accessible_gemini_models_filters_quota_zero_and_400(self) -> None:
+        def _fake_post(url: str, **kwargs):
+            resp = MagicMock()
+            resp.close.return_value = None
+            if "gemini-2.5-flash:" in url or "gemini-3.8-flash:" in url:
+                resp.status_code = 200
+            elif "gemini-4-neon:" in url:
+                resp.status_code = 429
+                resp.json.return_value = {"error": {"message": "Quota exceeded, limit: 0"}}
+            else:
+                resp.status_code = 400
+                resp.json.return_value = {"error": {"message": "Multiturn chat is not enabled"}}
+            return resp
+
+        candidates = ["gemini-2.5-flash", "gemini-4-neon", "gemini-3.8-flash", "gemini-bad"]
+        with patch("local_llm_client.requests.post", side_effect=_fake_post):
+            res = local_llm_client.probe_accessible_gemini_models(candidates, api_key="FAKE_KEY")
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["tested_count"], 4)
+        self.assertEqual(res["accessible"], ["gemini-2.5-flash", "gemini-3.8-flash"])
+        self.assertIn("gemini-4-neon", res["blocked"])
+        self.assertIn("gemini-bad", res["blocked"])
+        self.assertIn("429", res["blocked"]["gemini-4-neon"])
+
     def test_validate_gemini_cloud_url_and_localhost_isolation(self) -> None:
         self.assertEqual(
             local_llm_client.validate_gemini_cloud_url("https://generativelanguage.googleapis.com/v1beta/"),
@@ -885,6 +944,20 @@ class TestGeminiHybridMode(unittest.TestCase):
         self.assertGreaterEqual(stats["contracts_masked"], 1)
         self.assertGreaterEqual(stats["patterns_masked"], 4)
         self.assertGreaterEqual(stats["total_replacements"], 7)
+
+        # Codes supports / ISIN alphanumériques jamais corrompus, vrais ID/téléphones masqués
+        code_text = (
+            "Codes supports : SUR000001234, FR0000012345, FR0123456789 ; "
+            "ID personne 000000123456 ; tel 0612345678."
+        )
+        masked_codes, _ = gw.pseudonymize_text(code_text)
+        self.assertIn("SUR000001234", masked_codes)
+        self.assertIn("FR0000012345", masked_codes)
+        self.assertIn("FR0123456789", masked_codes)
+        self.assertIn("[ID_PERSONNE_MASQUE]", masked_codes)
+        self.assertNotIn("000000123456", masked_codes)
+        self.assertIn("[TEL_MASQUE]", masked_codes)
+        self.assertNotIn("0612345678", masked_codes)
 
         # Dé-pseudonymisation
         deanon = gw.deanonymize_text(f"Client {bernard_code} — contrat {sample_ctr_code} — inconnu CLIENT_999")
@@ -1138,6 +1211,150 @@ class TestGeminiHybridMode(unittest.TestCase):
             self.assertFalse(missing_loaded)
             self.assertEqual(missing_prompt, suivi_local_tools.SYSTEM_PROMPT_HYBRID)
 
+    def test_antigravity_cli_agent_turn_end_to_end_isolated_no_pii(self) -> None:
+        import os
+        import subprocess as _sp
+        import contract_ai_advisor
+
+        gw = hybrid_privacy_gateway.HybridPrivacyGateway(demo_mode=True)
+        bernard_code = gw.vault.clients["BERNARD Anne"]
+        calls_seen: list[dict] = []
+        real_run = _sp.run
+
+        def _fake_run(cmd, **kwargs):
+            if not cmd or str(cmd[0]) != "/usr/local/bin/agy":
+                return real_run(cmd, **kwargs)
+            cwd_p = Path(kwargs["cwd"])
+            calls_seen.append(
+                {
+                    "cmd": list(cmd),
+                    "cwd": cwd_p,
+                    "cwd_entries": list(cwd_p.iterdir()),
+                    "env": dict(kwargs.get("env") or {}),
+                }
+            )
+            if len(calls_seen) == 1:
+                text_out = (
+                    "```json_tool_calls\n"
+                    + json.dumps(
+                        [{"name": "suivi_clients", "arguments": {"search": bernard_code}}],
+                        ensure_ascii=False,
+                    )
+                    + "\n```"
+                )
+            else:
+                text_out = f"Voici la synthèse des contrats de {bernard_code}."
+            proc = MagicMock()
+            proc.returncode = 0
+            proc.stderr = ""
+            proc.stdout = json.dumps(
+                {
+                    "conversation_id": f"conv-agy-{len(calls_seen)}",
+                    "status": "SUCCESS",
+                    "response": text_out,
+                    "duration_seconds": 1.25,
+                    "usage": {"input_tokens": 1200, "output_tokens": 80},
+                },
+                ensure_ascii=False,
+            )
+            return proc
+
+        with patch.dict(
+            os.environ,
+            {"ANTIGRAVITY_CSRF_TOKEN": "tok-secret", "ANTIGRAVITY_PROJECT_ID": "proj-secret"},
+            clear=False,
+        ), patch.object(
+            contract_ai_advisor, "_resolve_agy_binary", return_value="/usr/local/bin/agy"
+        ), patch.object(
+            contract_ai_advisor.subprocess, "run", side_effect=_fake_run
+        ):
+            turn = local_llm_client.run_agent_turn(
+                backend="antigravity_cli",
+                base_url="antigravity-cli://local",
+                model="gemini-4-hydrogen-low",
+                history_messages=[],
+                user_text="Liste les contrats de anne bernard",
+                demo_mode=True,
+                api_key=None,
+                gateway=gw,
+                stream=True,
+            )
+
+        self.assertEqual(len(calls_seen), 2)
+        for idx, c in enumerate(calls_seen):
+            self.assertIn("--sandbox", c["cmd"])
+            self.assertIn("--disable-slash-commands", c["cmd"])
+            self.assertEqual(c["cwd_entries"], [], f"cwd non vide à l'étape {idx + 1}")
+            self.assertNotEqual(c["cwd"].resolve(), Path(APP_DIR).resolve())
+            self.assertFalse(c["cwd"].exists(), f"cwd temporaire non supprimé à l'étape {idx + 1}")
+            self.assertNotIn("ANTIGRAVITY_CSRF_TOKEN", c["env"])
+            self.assertNotIn("ANTIGRAVITY_PROJECT_ID", c["env"])
+            prompt_args = [a for a in c["cmd"] if a.startswith("--print=")]
+            self.assertEqual(len(prompt_args), 1)
+            self.assertNotIn("bernard", prompt_args[0].lower(), f"Fuite 'bernard' étape {idx + 1}")
+            self.assertIsNone(re.search(r"\banne\b", prompt_args[0], re.IGNORECASE), f"Fuite 'anne' étape {idx + 1}")
+
+        self.assertEqual(len(turn.get("tool_events") or []), 1)
+        self.assertEqual(turn["tool_events"][0]["tool_name"], "suivi_clients")
+        self.assertEqual(turn["tool_events"][0]["status"], "ok")
+        self.assertIn("BERNARD Anne", turn["content"])
+        self.assertNotIn(bernard_code, turn["content"])
+        rep = turn.get("privacy_report") or {}
+        self.assertEqual(rep.get("mode"), "antigravity_cli")
+        self.assertEqual(rep.get("tools_sent_count"), 1)
+        self.assertGreaterEqual(int(rep.get("tools_client_tokens") or 0), 1)
+        self.assertGreaterEqual(int(rep.get("response_client_tokens_restored") or 0), 1)
+        self.assertGreaterEqual(int(rep.get("total_pseudonyms_exchanged") or 0), 2)
+        tool_payloads = rep.get("tool_payloads_sent") or []
+        self.assertEqual(len(tool_payloads), 1)
+        self.assertEqual(tool_payloads[0]["tool_name"], "suivi_clients")
+        self.assertNotIn("bernard", str(tool_payloads[0]["payload_preview"]).lower())
+        self.assertIsNone(re.search(r"\banne\b", str(tool_payloads[0]["payload_preview"]), re.IGNORECASE))
+        reply_prev = str(rep.get("anonymized_reply_preview") or "")
+        self.assertIn(bernard_code, reply_prev)
+        self.assertNotIn("bernard", reply_prev.lower())
+
+    def test_conversation_store_pin_migration_and_ordering(self) -> None:
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "legacy_pin.db"
+            with sqlite3.connect(str(db_path)) as conn:
+                conn.executescript(
+                    """
+                    CREATE TABLE conversations (
+                        id TEXT PRIMARY KEY,
+                        title TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL,
+                        backend TEXT,
+                        model TEXT,
+                        demo_mode INTEGER DEFAULT 0
+                    );
+                    INSERT INTO conversations (id, title, created_at, updated_at, backend, model, demo_mode)
+                    VALUES ('c_old', 'Ancienne discussion', '2026-01-01T10:00:00', '2026-01-01T10:00:00', 'ollama', 'qwen3.5:9b', 1);
+                    INSERT INTO conversations (id, title, created_at, updated_at, backend, model, demo_mode)
+                    VALUES ('c_new', 'Nouvelle discussion', '2026-01-02T10:00:00', '2026-01-02T10:00:00', 'ollama', 'qwen3.5:9b', 1);
+                    """
+                )
+
+            store = local_llm_client.ConversationStore(db_path=db_path)
+            before = store.list_conversations()
+            self.assertEqual([c["id"] for c in before], ["c_new", "c_old"])
+
+            self.assertTrue(store.toggle_pin_conversation("c_old"))
+            after_pin = store.list_conversations()
+            self.assertEqual([c["id"] for c in after_pin], ["c_old", "c_new"])
+            self.assertEqual(int(after_pin[0]["pinned"]), 1)
+
+            # Recherche respectant aussi l'épinglage
+            searched = store.list_conversations(search="discussion")
+            self.assertEqual([c["id"] for c in searched], ["c_old", "c_new"])
+
+            self.assertFalse(store.toggle_pin_conversation("c_old"))
+            after_unpin = store.list_conversations()
+            self.assertEqual([c["id"] for c in after_unpin], ["c_new", "c_old"])
+
     def test_conversation_store_privacy_report_migration(self) -> None:
         import sqlite3
 
@@ -1186,6 +1403,512 @@ class TestGeminiHybridMode(unittest.TestCase):
             msgs = store.get_messages(conv_id)
             self.assertEqual(len(msgs), 1)
             self.assertEqual(msgs[0]["privacy_report"], report)
+
+
+class TestContractAiAdvisor(unittest.TestCase):
+    def test_analyse_360_demo_anonymized_no_pii(self) -> None:
+        import contract_ai_advisor
+
+        gw = hybrid_privacy_gateway.HybridPrivacyGateway(demo_mode=True)
+        bernard_code = gw.vault.clients["BERNARD Anne"]
+        real_ctr_nums = [
+            num for num, code in gw.vault.contracts.items()
+            if code in {
+                str(r) for r in []
+            }
+        ]
+        from data_loader import load_suivi_dataset
+
+        ds = load_suivi_dataset(demo_mode=True, include_history=False)
+        df_c = ds.get("df_contrats_raw")
+        if df_c is None or df_c.empty:
+            df_c = ds["df_contrats"]
+        bernard_rows = df_c[df_c["Titulaire(s)"].astype(str).str.contains("BERNARD", case=False, na=False)]
+        real_ctr_nums = [str(v).strip() for v in bernard_rows["N° de contrat"].dropna().tolist() if str(v).strip()]
+
+        res = contract_ai_advisor.build_contract_360_dossier(
+            client=bernard_code,
+            demo_mode=True,
+            anonymize=True,
+            include_model_lists=True,
+            gateway=gw,
+        )
+        self.assertTrue(res["anonymized"])
+        dossier = res["dossier"]
+        self.assertIn("contrat", dossier)
+        self.assertIn("evolution_performance", dossier)
+        self.assertIn("allocation_actuelle", dossier)
+        self.assertIn("referentiel_cabinet", dossier)
+        self.assertGreater(len(dossier["allocation_actuelle"]["lignes"]), 0)
+        self.assertGreater(len(dossier["allocation_actuelle"]["repartition_classes"]), 0)
+        self.assertGreaterEqual(dossier["referentiel_cabinet"]["nb_listes_compatibles"], 1)
+        ref_cab = dossier["referentiel_cabinet"]
+        self.assertIn("synthese_classes_modeles", ref_cab)
+        self.assertTrue(ref_cab["synthese_classes_modeles"], "synthese_classes_modeles doit résumer l'allocation modèle")
+        ref_ids = [ml.get("id") for ml in ref_cab["listes_types"]]
+        self.assertIn("xpro_2026_versements_complementaires", ref_ids)
+        self.assertNotIn("xpro_2026_versements_programmes", ref_ids)
+        self.assertNotIn("roadshow_2026_cristalliance_evoluper", ref_ids)
+        self.assertNotIn("roadshow_2026_selection_supports_slide_21", ref_ids)
+        listes_fonds = [
+            f
+            for ml in ref_cab["listes_types"]
+            for f in (ml.get("fonds") or [])
+        ]
+        self.assertTrue(
+            all(str(f.get("classe") or "").strip() for f in listes_fonds),
+            "Chaque support du référentiel cabinet doit renseigner sa classe",
+        )
+        self.assertTrue(listes_fonds, "Les listes types doivent contenir des supports")
+        self.assertTrue(
+            all(str(f.get("isin") or "").strip() and str(f.get("nom") or "").strip() for f in listes_fonds),
+            "Chaque support des listes types doit avoir un ISIN et un nom non vides",
+        )
+        self.assertTrue(
+            any(f.get("poids_cible_pct") is not None for f in listes_fonds),
+            "Au moins un support des listes types doit avoir un poids_cible_pct renseigné",
+        )
+        all_statuts = [f.get("statut_eligibilite") for f in listes_fonds] + [
+            ln.get("statut_eligibilite") for ln in dossier["allocation_actuelle"]["lignes"]
+        ]
+        self.assertIn(
+            "ouvert",
+            all_statuts,
+            "Au moins un statut d'éligibilité doit être résolu à 'ouvert' (pas uniquement 'non_verifie')",
+        )
+        isin_names = (res.get("meta") or {}).get("isin_names") or {}
+        self.assertIsInstance(isin_names, dict)
+        self.assertGreater(len(isin_names), 0)
+        self.assertTrue(
+            any(contract_ai_advisor._is_meaningful_fund_name(nom, isin) for isin, nom in isin_names.items()),
+            "meta['isin_names'] doit contenir des noms lisibles distincts des ISIN",
+        )
+
+        serialized = json.dumps(dossier, ensure_ascii=False)
+        self.assertNotIn("bernard", serialized.lower())
+        self.assertIsNone(re.search(r"\banne\b", serialized, re.IGNORECASE))
+        for ctr_num in real_ctr_nums:
+            self.assertNotIn(ctr_num, serialized)
+
+        # Test via execute_tool("suivi_analyse_360")
+        tool_res = suivi_local_tools.execute_tool(
+            "suivi_analyse_360",
+            {"client": "anne bernard"},
+            demo_mode=True,
+            anonymize=True,
+            conversation_id="unit_analyse_360",
+        )
+        self.assertEqual(tool_res["status"], "ok", msg=tool_res.get("message") or tool_res["llm_summary"])
+        self.assertNotIn("bernard", tool_res["llm_summary"].lower())
+        self.assertIn("allocation_actuelle", tool_res["llm_summary"])
+
+    def test_parse_and_validate_arbitrage_proposal(self) -> None:
+        import contract_ai_advisor
+
+        dossier = {
+            "allocation_actuelle": {
+                "lignes": [
+                    {
+                        "support": "Fonds A",
+                        "isin": "FR0000000001",
+                        "classe": "Actions",
+                        "encours_eur": 10000.0,
+                        "statut_eligibilite": "ouvert",
+                    },
+                    {
+                        "support": "Fonds B",
+                        "isin": "FR0000000002",
+                        "classe": "Obligations",
+                        "encours_eur": 5000.0,
+                        "statut_eligibilite": "ouvert",
+                    },
+                ]
+            },
+            "referentiel_cabinet": {
+                "listes_types": [
+                    {
+                        "id": "liste_test",
+                        "nom": "Liste Test",
+                        "fonds": [
+                            {"isin": "FR0000000003", "nom": "Fonds C", "poids_cible_pct": 50.0, "statut_eligibilite": "ouvert"},
+                        ],
+                    }
+                ]
+            },
+        }
+        fake_reply = (
+            "Analyse complète.\n\n"
+            "```json_arbitrage\n"
+            "{\n"
+            '  "profil_cible": "Équilibré",\n'
+            '  "synthese_arbitrage": "Alléger A vers B et C",\n'
+            '  "desinvestissements": [\n'
+            '    {"isin": "FR0000000001", "nom": "Fonds A", "pourcentage": 50},\n'
+            '    {"isin": "FR9999999999", "nom": "Inconnu", "pourcentage": 20}\n'
+            "  ],\n"
+            '  "reinvestissements": [\n'
+            '    {"isin": "FR0000000002", "nom": "Fonds B", "pourcentage": 30},\n'
+            '    {"isin": "FR0000000003", "nom": "Fonds C", "pourcentage": 30},\n'
+            '    {"isin": "FR8888888888", "nom": "ISIN Bidon", "pourcentage": 40}\n'
+            "  ]\n"
+            "}\n"
+            "```\n"
+        )
+        # Simuler un support fermé via mock de get_fund_contract_status
+        with patch.object(
+            contract_ai_advisor,
+            "get_fund_contract_status",
+            side_effect=lambda isin, contrat_label="", eligibility_data=None, id_contrat=None: "ferme" if isin == "FR0000000002" else "ouvert",
+        ):
+            prop = contract_ai_advisor.parse_and_validate_arbitrage_proposal(
+                fake_reply,
+                dossier,
+                contrat_nom="CRISTALLIANCE AVENIR",
+            )
+        self.assertIsNotNone(prop)
+        self.assertEqual(len(prop["desinvestissements"]), 1)
+        self.assertEqual(prop["desinvestissements"][0]["isin"], "FR0000000001")
+        # Fonds B fermé + ISIN bidon exclus -> Fonds C renormalisé à 100.00 %
+        self.assertEqual(len(prop["reinvestissements"]), 1)
+        self.assertEqual(prop["reinvestissements"][0]["isin"], "FR0000000003")
+        self.assertEqual(prop["reinvestissements"][0]["pourcentage"], 100.0)
+        self.assertGreaterEqual(len(prop["warnings"]), 3)
+
+    def test_request_gemini_contract_analysis_mocked_no_pii(self) -> None:
+        import contract_ai_advisor
+
+        gw = hybrid_privacy_gateway.HybridPrivacyGateway(demo_mode=True)
+        bernard_code = gw.vault.clients["BERNARD Anne"]
+        dossier_res = contract_ai_advisor.build_contract_360_dossier(
+            client=bernard_code,
+            demo_mode=True,
+            anonymize=True,
+            include_model_lists=True,
+            gateway=gw,
+        )
+        held_line = next(
+            ln
+            for ln in dossier_res["dossier"]["allocation_actuelle"]["lignes"]
+            if re.fullmatch(r"[A-Z]{2}[A-Z0-9]{9}[0-9]", str(ln.get("isin") or ""))
+        )
+        held_isin = held_line["isin"]
+        held_nom = held_line["support"]
+
+        fake_reply_text = (
+            f"### Synthèse pour {bernard_code}\n\n"
+            "L'évolution est conforme au profil.\n\n"
+            "```json_arbitrage\n"
+            "{\n"
+            '  "profil_cible": "Équilibré",\n'
+            '  "synthese_arbitrage": "Rééquilibrage simple",\n'
+            f'  "desinvestissements": [{{"isin": "{held_isin}", "nom": "{held_nom}", "pourcentage": 25, "justification": "Prise de bénéfices"}}],\n'
+            f'  "reinvestissements": [{{"isin": "{held_isin}", "nom": "{held_nom}", "pourcentage": 100, "justification": "Maintien"}}]\n'
+            "}\n"
+            "```\n"
+        )
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.raise_for_status.return_value = None
+        mock_resp.json.return_value = {
+            "candidates": [{"content": {"parts": [{"text": fake_reply_text}]}}],
+            "usageMetadata": {"promptTokenCount": 500, "candidatesTokenCount": 120},
+        }
+        mock_resp.close.return_value = None
+
+        captured_headers: list[dict] = []
+        captured_payloads: list[dict] = []
+
+        def _fake_post(url: str, **kwargs):
+            self.assertIn("generativelanguage.googleapis.com", url)
+            self.assertNotIn("?key=", url)
+            captured_headers.append(dict(kwargs.get("headers") or {}))
+            captured_payloads.append(kwargs.get("json") or {})
+            return mock_resp
+
+        with patch("local_llm_client.requests.post", side_effect=_fake_post):
+            analysis = contract_ai_advisor.request_gemini_contract_analysis(
+                dossier_res,
+                mode="analyse_et_arbitrage",
+                profil_cible="Équilibré",
+                consigne="Vérifier la concentration pour anne bernard",
+                model="gemini-2.5-flash",
+                api_key="FAKE_KEY_TEST",
+                gateway=gw,
+            )
+
+        self.assertEqual(len(captured_payloads), 1)
+        self.assertEqual(captured_headers[0].get("x-goog-api-key"), "FAKE_KEY_TEST")
+        serialized_req = json.dumps(captured_payloads[0], ensure_ascii=False)
+        self.assertNotIn("bernard", serialized_req.lower())
+        self.assertIsNone(re.search(r"\banne\b", serialized_req, re.IGNORECASE))
+
+        # Consigne pseudonymisée présente dans systemInstruction ET rappelée après le bloc JSON
+        sys_text = json.dumps(captured_payloads[0].get("systemInstruction") or {}, ensure_ascii=False)
+        user_text = str(((captured_payloads[0].get("contents") or [{}])[0].get("parts") or [{}])[0].get("text") or "")
+        expected_consigne = analysis.get("consigne") or ""
+        self.assertTrue(expected_consigne)
+        self.assertIn(bernard_code, expected_consigne)
+        self.assertIn("CONTRAINTE IMPÉRATIVE DU CONSEILLER", sys_text)
+        self.assertIn(expected_consigne, sys_text)
+        json_end = user_text.rfind("```")
+        reminder_pos = user_text.rfind("CHECKLIST FINALE OBLIGATOIRE")
+        self.assertGreater(reminder_pos, json_end)
+        self.assertIn(expected_consigne, user_text[reminder_pos:])
+
+        # Aperçu du prompt exposé sans PII et avec JSON déporté
+        sys_preview = str(analysis.get("system_prompt") or "")
+        usr_preview = str(analysis.get("user_prompt_preview") or "")
+        self.assertTrue(sys_preview)
+        self.assertTrue(usr_preview)
+        self.assertNotIn("bernard", sys_preview.lower())
+        self.assertIsNone(re.search(r"\banne\b", sys_preview, re.IGNORECASE))
+        self.assertNotIn("bernard", usr_preview.lower())
+        self.assertIsNone(re.search(r"\banne\b", usr_preview, re.IGNORECASE))
+        self.assertIn("[... JSON anonymisé affiché dans le volet dédié ci-dessous ...]", usr_preview)
+        self.assertIn("CHECKLIST FINALE OBLIGATOIRE", usr_preview)
+        self.assertIn(expected_consigne, usr_preview)
+
+        # Markdown dé-pseudonymisé et bloc json_arbitrage nettoyé
+        self.assertIn("BERNARD Anne", analysis["markdown"])
+        self.assertNotIn(bernard_code, analysis["markdown"])
+        self.assertNotIn("```json_arbitrage", analysis["markdown"])
+        self.assertIsNotNone(analysis["proposal"])
+        self.assertEqual(analysis["proposal"]["reinvestissements"][0]["pourcentage"], 100.0)
+
+    def test_resolve_fund_names_in_proposal_and_markdown(self) -> None:
+        import contract_ai_advisor
+
+        fund_isin = "FR001400KAV4"
+        fund_name = "Carmignac Credit 2029 A EUR Acc"
+        dossier = {
+            "allocation_actuelle": {
+                "lignes": [
+                    {
+                        "support": "Support obligataire vide",
+                        "isin": "FR0013505450",
+                        "classe": "Obligations",
+                        "encours_eur": 1000.0,
+                        "statut_eligibilite": "ouvert",
+                    },
+                ]
+            },
+            "referentiel_cabinet": {
+                "listes_types": [
+                    {
+                        "id": "liste_oblig",
+                        "nom": "Liste Obligataire",
+                        "fonds": [
+                            {"isin": fund_isin, "nom": fund_isin, "poids_cible_pct": 100.0, "statut_eligibilite": "ouvert"},
+                        ],
+                    }
+                ]
+            },
+        }
+        fake_reply = (
+            f"Réallouer vers {fund_isin}.\n"
+            f"Maintenir {fund_name} ({fund_isin}) en portefeuille.\n"
+            f"| {fund_name} | {fund_isin} | 100 % |\n\n"
+            "```json_arbitrage\n"
+            "{\n"
+            '  "profil_cible": "Équilibré",\n'
+            '  "synthese_arbitrage": "Arbitrage obligataire",\n'
+            '  "desinvestissements": [{"isin": "FR0013505450", "nom": "FR0013505450", "pourcentage": 100}],\n'
+            f'  "reinvestissements": [{{"isin": "{fund_isin}", "nom": "{fund_isin}", "pourcentage": 100}}]\n'
+            "}\n"
+            "```\n"
+        )
+        with patch.object(contract_ai_advisor, "get_fund_contract_status", return_value="ouvert"):
+            prop = contract_ai_advisor.parse_and_validate_arbitrage_proposal(
+                fake_reply,
+                dossier,
+                contrat_nom="CRISTALLIANCE AVENIR",
+                isin_names={fund_isin: fund_name},
+            )
+        self.assertIsNotNone(prop)
+        self.assertEqual(prop["desinvestissements"][0]["nom"], "Support obligataire vide")
+        self.assertEqual(prop["reinvestissements"][0]["nom"], fund_name)
+        self.assertEqual(prop["reinvestissements"][0]["isin"], fund_isin)
+
+        enriched = contract_ai_advisor._enrich_markdown_with_fund_names(
+            f"Réallouer vers {fund_isin}.\n"
+            f"Maintenir {fund_name} ({fund_isin}) en portefeuille.\n"
+            f"| {fund_name} | {fund_isin} | 100 % |\n",
+            {fund_isin: fund_name},
+        )
+        lines = enriched.splitlines()
+        self.assertEqual(lines[0], f"Réallouer vers {fund_name} ({fund_isin}).")
+        self.assertEqual(lines[1], f"Maintenir {fund_name} ({fund_isin}) en portefeuille.")
+        self.assertEqual(lines[2], f"| {fund_name} | {fund_isin} | 100 % |")
+
+    def test_compute_sri_weighted_prefers_sri_over_empty_srri(self) -> None:
+        import contract_ai_advisor
+        import numpy as np
+        import pandas as pd
+
+        df = pd.DataFrame(
+            {
+                "SRRI": [np.nan, np.nan, np.nan],
+                "SRI": [2, 4, 9],
+                "Encours en €": [1000.0, 3000.0, 500.0],
+            }
+        )
+        # Seules les lignes SRI 2 (1000 €) et 4 (3000 €) sont valides -> (2*1000 + 4*3000) / 4000 = 3.5
+        self.assertEqual(contract_ai_advisor._compute_sri_weighted(df), 3.5)
+
+    def test_antigravity_cli_health_parses_models_in_temp_dir(self) -> None:
+        import contract_ai_advisor
+        import os
+
+        captured: dict = {}
+
+        def _fake_run(cmd, **kwargs):
+            captured["cmd"] = list(cmd)
+            captured["cwd"] = kwargs.get("cwd")
+            captured["env"] = dict(kwargs.get("env") or {})
+            captured["stdin"] = kwargs.get("stdin")
+            proc = MagicMock()
+            proc.returncode = 0
+            proc.stderr = ""
+            proc.stdout = (
+                "\r\x1b[2K⠋ Fetching available models..."
+                "\r\x1b[2Kgemini-4-hydrogen-low\tGemini Hydrogen (Low)\n"
+                "gemini-4-neon-medium     Gemini Neon (Medium)\n"
+                "claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)\n"
+            )
+            return proc
+
+        with patch.dict(
+            os.environ,
+            {
+                "ANTIGRAVITY_CONVERSATION_ID": "secret-conv",
+                "ANTIGRAVITY_CSRF_TOKEN": "secret-csrf",
+                "ANTIGRAVITY_PROJECT_ID": "secret-proj",
+            },
+            clear=False,
+        ), patch.object(
+            contract_ai_advisor, "_resolve_agy_binary", return_value="/usr/local/bin/agy"
+        ), patch.object(
+            contract_ai_advisor.subprocess, "run", side_effect=_fake_run
+        ):
+            health = contract_ai_advisor.check_antigravity_cli_health()
+
+        self.assertTrue(health["ok"])
+        self.assertEqual(
+            health["models"],
+            ["gemini-4-hydrogen-low", "gemini-4-neon-medium", "claude-sonnet-5-5-high"],
+        )
+        self.assertEqual(health["labels"]["gemini-4-neon-medium"], "Gemini Neon (Medium)")
+        self.assertEqual(health["recommended"], "gemini-4-neon-medium")
+        self.assertEqual(captured["cmd"], ["/usr/local/bin/agy", "models"])
+        self.assertNotEqual(Path(captured["cwd"]).resolve(), Path(APP_DIR).resolve())
+        self.assertFalse(Path(captured["cwd"]).exists(), "Le répertoire temporaire doit être supprimé après l'appel")
+        for key in ("ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_CSRF_TOKEN", "ANTIGRAVITY_PROJECT_ID"):
+            self.assertNotIn(key, captured["env"])
+
+    def test_request_contract_analysis_via_antigravity_cli_isolated_no_pii(self) -> None:
+        import contract_ai_advisor
+        import os
+
+        gw = hybrid_privacy_gateway.HybridPrivacyGateway(demo_mode=True)
+        bernard_code = gw.vault.clients["BERNARD Anne"]
+        dossier_res = contract_ai_advisor.build_contract_360_dossier(
+            client=bernard_code,
+            demo_mode=True,
+            anonymize=True,
+            include_model_lists=True,
+            gateway=gw,
+        )
+        held_line = next(
+            ln
+            for ln in dossier_res["dossier"]["allocation_actuelle"]["lignes"]
+            if re.fullmatch(r"[A-Z]{2}[A-Z0-9]{9}[0-9]", str(ln.get("isin") or ""))
+        )
+        held_isin = held_line["isin"]
+        held_nom = held_line["support"]
+
+        fake_reply_text = (
+            f"### Synthèse pour {bernard_code}\n\n"
+            f"Maintenir {held_isin} conforme au profil.\n\n"
+            "```json_arbitrage\n"
+            "{\n"
+            '  "profil_cible": "Équilibré",\n'
+            '  "synthese_arbitrage": "Rééquilibrage simple",\n'
+            f'  "desinvestissements": [{{"isin": "{held_isin}", "nom": "{held_isin}", "pourcentage": 25}}],\n'
+            f'  "reinvestissements": [{{"isin": "{held_isin}", "nom": "{held_isin}", "pourcentage": 100}}]\n'
+            "}\n"
+            "```\n"
+        )
+        captured: dict = {}
+
+        def _fake_run(cmd, **kwargs):
+            captured["cmd"] = list(cmd)
+            captured["cwd"] = kwargs.get("cwd")
+            captured["cwd_entries"] = list(Path(kwargs["cwd"]).iterdir()) if kwargs.get("cwd") else None
+            captured["env"] = dict(kwargs.get("env") or {})
+            proc = MagicMock()
+            proc.returncode = 0
+            proc.stderr = ""
+            proc.stdout = json.dumps(
+                {
+                    "conversation_id": "conv-temp-1",
+                    "status": "SUCCESS",
+                    "response": fake_reply_text,
+                    "duration_seconds": 3.21,
+                    "usage": {"input_tokens": 5000, "output_tokens": 300, "thinking_tokens": 120},
+                },
+                ensure_ascii=False,
+            )
+            return proc
+
+        with patch.dict(
+            os.environ,
+            {"ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:9999", "ANTIGRAVITY_CSRF_TOKEN": "tok"},
+            clear=False,
+        ), patch.object(
+            contract_ai_advisor, "_resolve_agy_binary", return_value="/usr/local/bin/agy"
+        ), patch.object(
+            contract_ai_advisor.subprocess, "run", side_effect=_fake_run
+        ):
+            analysis = contract_ai_advisor.request_gemini_contract_analysis(
+                dossier_res,
+                mode="analyse_et_arbitrage",
+                profil_cible="Équilibré",
+                consigne="Ne pas toucher aux lignes de anne bernard en hausse",
+                model="gemini-4-hydrogen-low",
+                api_key=None,
+                gateway=gw,
+                engine="antigravity_cli",
+            )
+
+        self.assertEqual(analysis["engine"], "antigravity_cli")
+        self.assertEqual(analysis["model"], "gemini-4-hydrogen-low")
+        cmd = captured["cmd"]
+        self.assertIn("--sandbox", cmd)
+        self.assertIn("--disable-slash-commands", cmd)
+        self.assertIn("--output-format", cmd)
+        self.assertIn("json", cmd)
+        print_args = [a for a in cmd if a.startswith("--print=")]
+        self.assertEqual(len(print_args), 1)
+        prompt_sent = print_args[0]
+        self.assertIn("N'utilise AUCUN outil", prompt_sent)
+        self.assertNotIn("bernard", prompt_sent.lower())
+        self.assertIsNone(re.search(r"\banne\b", prompt_sent, re.IGNORECASE))
+
+        # Isolation du répertoire temporaire et des variables d'environnement
+        cwd_path = Path(captured["cwd"])
+        self.assertEqual(captured["cwd_entries"], [], "Le répertoire temporaire de travail doit être vide")
+        self.assertNotEqual(cwd_path.resolve(), Path(APP_DIR).resolve())
+        self.assertFalse(cwd_path.exists(), "Le répertoire temporaire doit être nettoyé après exécution")
+        self.assertNotIn("ANTIGRAVITY_LS_ADDRESS", captured["env"])
+        self.assertNotIn("ANTIGRAVITY_CSRF_TOKEN", captured["env"])
+
+        # Réponse dé-pseudonymisée, noms de fonds enrichis et proposition validée à 100 %
+        self.assertIn("BERNARD Anne", analysis["markdown"])
+        self.assertNotIn(bernard_code, analysis["markdown"])
+        self.assertIn(f"{held_nom} ({held_isin})", analysis["markdown"])
+        self.assertIsNotNone(analysis["proposal"])
+        self.assertEqual(analysis["proposal"]["reinvestissements"][0]["nom"], held_nom)
+        self.assertEqual(analysis["proposal"]["reinvestissements"][0]["pourcentage"], 100.0)
 
 
 if __name__ == "__main__":

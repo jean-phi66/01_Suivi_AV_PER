@@ -23,7 +23,7 @@ description: >-
 
 | Outil | Rôle | Actions (`action` requis) | Paramètres |
 | :--- | :--- | :--- | :--- |
-| **`suivi_consulter`** | Lecture, analyses, bilans et synchro | `clients`, `contrats_par_fonds`, `summary`, `perfo`, `composition`, `projection`, `export_bilan`, `search_funds`, `sync`, `sync_apicil` | `action`, `client`, `contrat`, `search`, `enveloppe`, `query`, `years`, `monthly`, `format`, `generate_charts`, `options` |
+| **`suivi_consulter`** | Lecture, analyses, bilans et synchro | `clients`, `contrats_par_fonds`, `analyse_360`, `summary`, `perfo`, `composition`, `projection`, `export_bilan`, `search_funds`, `sync`, `sync_apicil` | `action`, `client`, `contrat`, `search`, `enveloppe`, `query`, `years`, `monthly`, `format`, `generate_charts`, `options` |
 | **`suivi_listes`** | **Paniers modèles types uniquement** (*ne liste JAMAIS les contrats clients*) | `list`, `show`, `save`, `delete`, `eligibility`, `check-eligibility`, `push-quantalys` | `action`, `id`, `nom`, `operation`, `fonds`, `equiponderer`, `confirmation_token`, `options` |
 | **`suivi_operation`** | Opérations contrats & fiches conseil PDF | `versement_context`, `versement`, `versement_programme_context`, `versement_programme`, `arbitrage_context`, `arbitrage`, `arbitrage_progressif` | `action`, `client`, `contrat`, `montant`, `frais`, `periodicite`, `date_effet`, `suspend`, `prorata`, `desinvest_all`, `desinvest`, `reinvest`, `alloc`, `liste_type`, `equiponderer`, `skip_blocked`, `profil`, `annexe_pdf`, `fiche_conseil_pdf`, `gratuit`, `taux_arbitrage`, `per_deductible`, `suravenir`, `apicil`, `save`, `create`, `otp`, `confirmation_token`, `options` |
 

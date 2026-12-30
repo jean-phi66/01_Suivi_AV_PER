@@ -176,10 +176,10 @@ _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 _IBAN_RE = re.compile(
     r"\b(?:FR\d{2}(?:[\s-]?[A-Z0-9*X]{2,4}){3,8}|[A-Z]{2}\d{2}(?:[\s-]?[A-Z0-9]{4}){2,7}(?:[\s-]?[A-Z0-9]{1,4})?)\b"
 )
-_PHONE_RE = re.compile(r"(?<!\d)(?:\+33[\s.-]?[1-9]|0[1-9])(?:[\s.-]?\d{2}){4}(?!\d)")
+_PHONE_RE = re.compile(r"(?<![A-Za-z0-9])(?:\+33[\s.-]?[1-9]|0[1-9])(?:[\s.-]?\d{2}){4}(?![A-Za-z0-9])")
 _URL_PERSON_ID_RE = re.compile(r"(rp_personId(?:=|%3D))(?:[^&\"'\s%]|%(?!26))+", re.IGNORECASE)
 _URL_CONTRACT_REF_RE = re.compile(r"(rp_contractReference(?:=|%3D))(?:[^&\"'\s%]|%(?!26))+", re.IGNORECASE)
-_LONG_PERSON_ID_RE = re.compile(r"(?<!\d)0{5,}\d{4,}(?!\d)")
+_LONG_PERSON_ID_RE = re.compile(r"(?<![A-Za-z0-9])0{5,}\d{4,}(?![A-Za-z0-9])")
 
 _CLIENT_TOKEN_RE = re.compile(r"^CLIENT_(\d+)$", re.IGNORECASE)
 _CONTRACT_TOKEN_RE = re.compile(r"\bCTR_(\d+)\b", re.IGNORECASE)

@@ -48,7 +48,7 @@ _PENDING_TOKENS: dict[str, dict[str, Any]] = {}
 
 COMPACT_MCP_INSTRUCTIONS = """Serveur MCP local RGPD « Suivi AV/PER » (mode compact : 3 outils uniquement).
 N'appelle JAMAIS list_mcp_tools plus d'une seule fois : tu connais déjà les 3 outils :
-1. `suivi_consulter` : lecture/analyse/synchro (`action`: clients, contrats_par_fonds, summary, perfo, composition, projection, export_bilan, search_funds, sync, sync_apicil).
+1. `suivi_consulter` : lecture/analyse/synchro (`action`: clients, contrats_par_fonds, analyse_360, summary, perfo, composition, projection, export_bilan, search_funds, sync, sync_apicil).
 2. `suivi_listes` : paniers modèles de fonds types UNIQUEMENT, jamais les contrats clients (`action`: list, show, save, delete, eligibility, check-eligibility, push-quantalys).
 3. `suivi_operation` : opérations et fiches conseil (`action`: versement_context, versement [Annexe Quantalys: annexe_pdf="auto"], versement_programme_context, versement_programme [Fiche Conseil VP: fiche_conseil_pdf="auto"], arbitrage_context, arbitrage [Fiche Conseil: fiche_conseil_pdf="auto"], arbitrage_progressif).
 Règles : omets tout paramètre inconnu (jamais "à déterminer"). Ne passe JAMAIS save=true ni create=true sans accord explicite de l'utilisateur."""
@@ -56,6 +56,7 @@ Règles : omets tout paramètre inconnu (jamais "à déterminer"). Ne passe JAMA
 _CONSULT_ACTION_MAP: dict[str, str] = {
     "clients": "suivi_clients",
     "contrats_par_fonds": "suivi_contrats_par_fonds",
+    "analyse_360": "suivi_analyse_360",
     "summary": "suivi_summary",
     "perfo": "suivi_perfo",
     "composition": "suivi_composition",

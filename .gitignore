@@ -2,6 +2,8 @@
 00_Exports/
 defaults/anonymize_vault.json
 Bilan_*.pdf
+Bilan_*.pptx
+.wrangler/
 
 # Fichiers Python
 __pycache__/

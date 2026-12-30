@@ -97,6 +97,10 @@ REAL_DATA_ANNEXES_PATH = str(_ANNEXES_DIR) + os.sep
 REAL_DATA_OLD_PATH = str(_OLD_DIR) + os.sep
 _FONDS_MODELES_DIR = _FONDS_DIR / "listes_types"
 REAL_DATA_FONDS_MODELES_DIR = _FONDS_MODELES_DIR
+_FONDS_DOCS_DIR = _FONDS_DIR / "documents"
+REAL_DATA_FONDS_DOCS_DIR = _FONDS_DOCS_DIR
+FONDS_DOCUMENTS_INDEX_FILE = _FONDS_DOCS_DIR / "index.json"
+FONDS_EXPOSITIONS_FILE = _FONDS_DIR / "expositions_fonds.json"
 
 
 def _resolve_demo_file(filename: str) -> str:
@@ -157,6 +161,7 @@ def ensure_data_structure() -> None:
         "old",
     ):
         _resolve_subdir(BASE_EXPORTS_DIR, subdir_name).mkdir(parents=True, exist_ok=True)
+    _FONDS_DOCS_DIR.mkdir(parents=True, exist_ok=True)
 
     DEFAULTS_DIR.mkdir(parents=True, exist_ok=True)
 

@@ -3875,6 +3875,68 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Pour --action push-quantalys avec --id-contrat, exclut automatiquement les supports fermés/indisponibles sur ce contrat.",
     )
 
+    p_al = sub.add_parser(
+        "analyse-liste",
+        parents=[common],
+        help="Analyse quantitative d'une ou plusieurs listes de fonds types (VL, backtest, corrélations, marginales, Markowitz) + graphiques PNG.",
+    )
+    p_al.add_argument("--liste", action="append", default=[], help="ID ou nom de liste type (répétable).")
+    p_al.add_argument("--isin", action="append", default=[], help="Code ISIN explicite (répétable).")
+    p_al.add_argument(
+        "--alloc",
+        action="append",
+        default=[],
+        help="Pondération personnalisée ISIN=PCT (répétable) pour simuler/backtester une allocation proposée.",
+    )
+    p_al.add_argument(
+        "--scenario-label",
+        type=str,
+        default="",
+        help="Libellé de scénario affiché sur les graphiques (ex: 'Allocation proposée').",
+    )
+    p_al.add_argument("--horizon", choices=["1 an", "3 ans", "5 ans", "Max"], default="3 ans", help="Horizon temporel commun.")
+    p_al.add_argument("--frequency", choices=["daily_bdays", "weekly"], default="daily_bdays", help="Fréquence des rendements.")
+    p_al.add_argument("--rebalance", choices=["monthly", "annual", "buy_and_hold", "daily"], default="monthly", help="Mode de rééquilibrage.")
+    p_al.add_argument("--rf-annual-pct", type=float, default=0.0, help="Taux sans risque annuel en %% (défaut 0.0).")
+    p_al.add_argument("--max-weight-pct", type=float, default=100.0, help="Plafond de poids Markowitz en %% (défaut 100.0).")
+    p_al.add_argument("--no-vl-series", action="store_true", help="Ne pas inclure les trajectoires mensuelles Base 100.")
+    p_al.add_argument("--no-correlations", action="store_true", help="Désactiver l'analyse des corrélations.")
+    p_al.add_argument("--no-marginal", action="store_true", help="Désactiver les contributions marginales.")
+    p_al.add_argument("--no-frontier", action="store_true", help="Désactiver la frontière efficiente Markowitz.")
+    p_al.add_argument("--no-eligibility", action="store_true", help="Désactiver l'éligibilité contrats.")
+    p_al.add_argument("--no-sri", action="store_true", help="Désactiver le calcul du SRI Optimiz.")
+    p_al.add_argument("--no-exposures", action="store_true", help="Désactiver l'agrégation des expositions Optimiz.")
+
+    p_exp = sub.add_parser(
+        "expositions-fonds",
+        parents=[common],
+        help="Synchronise ou consulte les expositions (géo, devises, secteurs, notations, durées, Top 10, SRI DIC, frais PRIIPs) depuis Optimiz-Portfolio.",
+    )
+    p_exp.add_argument("--action", choices=["show", "sync"], default="show", help="show (cache local) ou sync (Optimiz-Portfolio).")
+    p_exp.add_argument("--liste", action="append", default=[], help="ID ou nom de liste type (répétable).")
+    p_exp.add_argument("--isin", action="append", default=[], help="Code ISIN explicite (répétable).")
+
+    p_df = sub.add_parser(
+        "docs-fonds",
+        parents=[common],
+        help="Lister ou lire les documents fonds archivés (Reporting / DIC / Prospectus / TermSheet / SFDR).",
+    )
+    p_df.add_argument("--action", choices=["list", "read"], default="list", help="Action à effectuer.")
+    p_df.add_argument("--liste", type=str, default=None, help="Filtrer par ID ou nom de liste type.")
+    p_df.add_argument("--isin", type=str, default=None, help="Filtrer/cibler par code ISIN.")
+    p_df.add_argument(
+        "--doc-type",
+        choices=["all", "reporting", "dic", "prospectus", "termsheet", "sfdr"],
+        default="all",
+        help="Type de document.",
+    )
+    p_df.add_argument("--latest-only", action="store_true", help="Ne retourner que la dernière version par (fonds, type).")
+    p_df.add_argument("--doc-id", type=str, default=None, help="Identifiant exact du document à lire (action read).")
+    p_df.add_argument("--version-index", type=int, default=0, help="0 = dernière version, 1 = précédente, etc.")
+    p_df.add_argument("--page-start", type=int, default=1, help="Première page à lire (1-indexé).")
+    p_df.add_argument("--page-end", type=int, default=None, help="Dernière page incluse (optionnel).")
+    p_df.add_argument("--max-chars", type=int, default=14000, help="Limite de caractères retournés (max 24000).")
+
     p_priv = sub.add_parser(
         "privacy",
         parents=[common],
@@ -3899,6 +3961,161 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     return parser
+
+
+def _handle_analyse_liste(args: argparse.Namespace) -> tuple[dict[str, Any], dict[str, str]]:
+    """Exécute l'analyse quantitative de liste(s) type(s) et exporte les graphiques PNG si --charts-dir est fourni."""
+    from analyse_liste_fonds_utils import build_quant_analysis_dossier_for_llm
+
+    want_charts = bool(args.charts_dir)
+    res = build_quant_analysis_dossier_for_llm(
+        liste_types=args.liste or None,
+        isins=args.isin or None,
+        alloc=args.alloc or None,
+        scenario_label=str(args.scenario_label or "").strip(),
+        horizon=args.horizon,
+        frequency=args.frequency,
+        rebalance=args.rebalance,
+        rf_annual=float(args.rf_annual_pct or 0.0) / 100.0,
+        max_weight=min(max(float(args.max_weight_pct or 100.0) / 100.0, 0.10), 1.0),
+        include_vl_series=not bool(args.no_vl_series),
+        include_correlations=not bool(args.no_correlations),
+        include_marginal=not bool(args.no_marginal),
+        include_frontier=not bool(args.no_frontier),
+        include_eligibility=not bool(args.no_eligibility),
+        include_docs_inventory=True,
+        include_sri=not bool(args.no_sri),
+        include_exposures=not bool(args.no_exposures),
+        return_raw_objects=want_charts,
+    )
+    if want_charts:
+        from analyse_liste_fonds_charts import export_analysis_charts_png
+
+        dossier, raw_bundle = res
+        charts = export_analysis_charts_png(dossier, raw_bundle, Path(args.charts_dir))
+        if charts:
+            dossier["charts_generated"] = list(charts.keys())
+        return dossier, charts
+    return res, {}
+
+
+def _handle_docs_fonds(args: argparse.Namespace) -> tuple[dict[str, Any], dict[str, str]]:
+    """Liste ou lit les documents PDF archivés (Reporting, DIC, Prospectus, TermSheet, SFDR)."""
+    from fonds_documents_utils import (
+        DOC_TYPES,
+        load_documents_index,
+        query_archived_documents,
+        read_archived_document_text,
+    )
+
+    if args.action == "read":
+        dt = "reporting" if args.doc_type == "all" else args.doc_type
+        doc_data = read_archived_document_text(
+            doc_id=args.doc_id or None,
+            isin=args.isin or None,
+            doc_type=dt,
+            version_index=int(args.version_index or 0),
+            page_start=int(args.page_start or 1),
+            page_end=int(args.page_end) if args.page_end is not None else None,
+            max_chars=min(max(1000, int(args.max_chars or 14000)), 24000),
+        )
+        return doc_data, {}
+
+    idx_meta = load_documents_index()
+    docs = query_archived_documents(
+        liste_type=args.liste or None,
+        isin=args.isin or None,
+        doc_type=None if args.doc_type == "all" else args.doc_type,
+        latest_only=bool(args.latest_only),
+    )
+    rows = [
+        {
+            "doc_id": d.get("doc_id"),
+            "isin": d.get("isin"),
+            "fund_name": d.get("fund_name"),
+            "doc_type": d.get("doc_type"),
+            "doc_type_label": DOC_TYPES.get(str(d.get("doc_type") or ""), str(d.get("doc_type") or "")),
+            "doc_date": d.get("doc_date"),
+            "downloaded_at": d.get("downloaded_at"),
+            "source": d.get("source"),
+            "pages": d.get("pages"),
+            "text_chars": d.get("text_chars"),
+            "listes": d.get("listes") or [],
+        }
+        for d in docs
+        if d.get("exists_on_disk", True)
+    ]
+    return {
+        "last_sync_at": idx_meta.get("last_sync_at"),
+        "count": len(rows),
+        "documents": rows,
+    }, {}
+
+
+def _handle_expositions_fonds(args: argparse.Namespace) -> tuple[dict[str, Any], dict[str, str]]:
+    """Consulte ou synchronise les expositions Optimiz-Portfolio (géo, devises, secteurs, SRI DIC, frais PRIIPs)."""
+    from analyse_liste_fonds_utils import load_funds_exposures_cache
+    from fonds_modeles_utils import load_model_lists
+    from proxeema_client import load_proxeema_credentials, sync_fund_exposures_from_quantalys
+
+    target_funds: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    all_lists = load_model_lists()
+    for q in args.liste or []:
+        q_cf = str(q).strip().casefold()
+        for ml in all_lists:
+            if (
+                str(ml.get("id") or "").strip().casefold() == q_cf
+                or str(ml.get("nom") or "").strip().casefold() == q_cf
+                or q_cf in str(ml.get("nom") or "").strip().casefold()
+            ):
+                for f in ml.get("fonds") or []:
+                    iu = str(f.get("Code ISIN") or f.get("isin") or "").strip().upper()
+                    if iu and iu not in seen:
+                        seen.add(iu)
+                        target_funds.append(
+                            {
+                                "Code ISIN": iu,
+                                "Nom": str(f.get("Nom") or f.get("Support") or iu).strip(),
+                                "Type": str(f.get("Type") or "OPC").strip(),
+                            }
+                        )
+    for raw_isin in args.isin or []:
+        iu = str(raw_isin).strip().upper()
+        if iu and iu not in seen:
+            seen.add(iu)
+            target_funds.append({"Code ISIN": iu, "Nom": iu, "Type": "OPC"})
+
+    if args.action == "sync":
+        creds = load_proxeema_credentials()
+        if not creds or not creds.get("username") or not creds.get("password"):
+            raise RuntimeError("Identifiants Proxeema / Quantalys introuvables.")
+        if not target_funds:
+            for ml in all_lists:
+                for f in ml.get("fonds") or []:
+                    iu = str(f.get("Code ISIN") or f.get("isin") or "").strip().upper()
+                    if iu and iu not in seen:
+                        seen.add(iu)
+                        target_funds.append(
+                            {
+                                "Code ISIN": iu,
+                                "Nom": str(f.get("Nom") or f.get("Support") or iu).strip(),
+                                "Type": str(f.get("Type") or "OPC").strip(),
+                            }
+                        )
+        res = sync_fund_exposures_from_quantalys(creds["username"], creds["password"], target_funds)
+        return res, {}
+
+    cache = load_funds_exposures_cache()
+    fonds_map = cache.get("fonds") or {}
+    if target_funds:
+        filter_set = {f["Code ISIN"] for f in target_funds}
+        fonds_map = {k: v for k, v in fonds_map.items() if k in filter_set}
+    return {
+        "updated_at": cache.get("updated_at"),
+        "count": len(fonds_map),
+        "fonds": fonds_map,
+    }, {}
 
 
 def _handle_privacy(args: argparse.Namespace) -> tuple[dict[str, Any], dict[str, str]]:
@@ -4009,6 +4226,9 @@ def main() -> int:
         "arbitrage-progressif": _handle_arbitrage_progressif,
         "search-funds": _handle_search_funds,
         "listes-fonds": _handle_listes_fonds,
+        "analyse-liste": _handle_analyse_liste,
+        "docs-fonds": _handle_docs_fonds,
+        "expositions-fonds": _handle_expositions_fonds,
         "privacy": _handle_privacy,
     }
 

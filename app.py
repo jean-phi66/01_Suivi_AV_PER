@@ -89,6 +89,12 @@ projection_page = st.Page(
     icon = '📈'
 )
 
+analyse_ia_client_page = st.Page(
+    page = 'views/analyse_ia_client.py',
+    title = "Analyse IA & Arbitrage",
+    icon = '✨'
+)
+
 arbitrage_page = st.Page(
     page='views/arbitrage.py',
     title="Arbitrage",
@@ -161,6 +167,18 @@ analyse_liste_fonds_page = st.Page(
     icon = '🧪'
 )
 
+documents_fonds_page = st.Page(
+    page = 'views/documents_fonds.py',
+    title = "Documents fonds (DIC / Reporting)",
+    icon = '📥'
+)
+
+analyse_ia_fonds_page = st.Page(
+    page = 'views/analyse_ia_fonds.py',
+    title = "Analyse IA des fonds (agy)",
+    icon = '🧠'
+)
+
 typage_fonds_page = st.Page(
     page = 'views/typage_fonds_portefeuille.py',
     title = "Typage des fonds du portefeuille",
@@ -182,7 +200,7 @@ test_page = st.Page(
 nav_items = {
     "ASSISTANT IA (LOCAL / HYBRIDE)": [assistant_local_page],
     "DONNEES": [data_ingestion_page, extranet_proxeema_page],
-    "CLIENT": [client_page, composition_page, perfo_page, projection_page],
+    "CLIENT": [client_page, composition_page, perfo_page, projection_page, analyse_ia_client_page],
     "OPERATIONS": [
         vc_page,
         vp_page,
@@ -198,21 +216,35 @@ nav_items = {
         performance_fonds_page,
         tri_portefeuille_page,
     ],    
-    "PARAMETRES": [catalogue_fonds_page, listes_fonds_types_page, analyse_liste_fonds_page, typage_fonds_page, app_settings_page],
+    "ALLOCATION & FONDS": [
+        listes_fonds_types_page,
+        analyse_liste_fonds_page,
+        documents_fonds_page,
+        analyse_ia_fonds_page,
+    ],
+    "PARAMETRES": [
+        catalogue_fonds_page,
+        typage_fonds_page,
+        app_settings_page,
+    ],
 }
 
+_config_reloaded = _reload_module_if_modified("config")
 _reload_module_if_modified("operations_ui")
 _reload_module_if_modified("report_generator")
-_proxeema_reloaded = _reload_module_if_modified("proxeema_client")
+_proxeema_reloaded = _reload_module_if_modified("proxeema_client", force=_config_reloaded)
 _reload_module_if_modified("suravenir_arbitrage_ui", force=_proxeema_reloaded)
 _reload_module_if_modified("apicil_arbitrage_ui", force=_proxeema_reloaded)
 _reload_module_if_modified("fiche_conseil_arbitrage_ui")
 _reload_module_if_modified("fiche_conseil_vp_ui")
 _reload_module_if_modified("docusign_autofill")
-_reload_module_if_modified("analyse_liste_fonds_utils")
-_privacy_reloaded = _reload_module_if_modified("privacy_utils")
+_analyse_reloaded = _reload_module_if_modified("analyse_liste_fonds_utils", force=_config_reloaded or _proxeema_reloaded)
+_charts_reloaded = _reload_module_if_modified("analyse_liste_fonds_charts", force=_analyse_reloaded)
+_docs_reloaded = _reload_module_if_modified("fonds_documents_utils", force=_config_reloaded)
+_privacy_reloaded = _reload_module_if_modified("privacy_utils", force=_config_reloaded)
 _gateway_reloaded = _reload_module_if_modified("hybrid_privacy_gateway", force=_privacy_reloaded)
-_tools_reloaded = _reload_module_if_modified("suivi_local_tools", force=_privacy_reloaded)
+_advisor_reloaded = _reload_module_if_modified("contract_ai_advisor", force=_gateway_reloaded)
+_tools_reloaded = _reload_module_if_modified("suivi_local_tools", force=_privacy_reloaded or _advisor_reloaded or _docs_reloaded or _analyse_reloaded or _charts_reloaded)
 _reload_module_if_modified("local_llm_client", force=_tools_reloaded or _gateway_reloaded)
 _reload_module_if_modified("mcp_suivi_av_per", force=_tools_reloaded)
 

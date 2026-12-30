@@ -46,10 +46,10 @@ ALLOWED_LOCAL_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"
 GEMINI_API_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 ALLOWED_GEMINI_HOST = "generativelanguage.googleapis.com"
 RECOMMENDED_GEMINI_MODELS: list[str] = [
+    "gemini-2.5-flash",
     "gemini-3.8-flash",
     "gemini-3.6-flash",
     "gemini-3.5-flash",
-    "gemini-2.5-flash",
     "gemini-2.5-pro",
     "gemini-4-hydrogen",
     "gemini-4-carbon",
@@ -136,8 +136,43 @@ def _pick_recommended_gemini_model(models: list[str]) -> str:
     return models[0]
 
 
+_EXCLUDED_GEMINI_MODEL_TERMS: tuple[str, ...] = (
+    "embedding",
+    "imagen",
+    "veo",
+    "tts",
+    "aqa",
+    "robotics",
+    "transcribe",
+    "translate",
+    "image",
+    "live",
+    "audio",
+    "dialog",
+    "duplex",
+    "music",
+    "lyria",
+    "omni",
+    "genie",
+    "computer-use",
+    "deep-research",
+    "nano-banana",
+    "vision",
+)
+
+
+def _is_chat_capable_gemini_model(short_name: str, methods: list[str]) -> bool:
+    """Retourne True uniquement pour les modèles Gemini compatibles chat multi-tours et outils."""
+    low = str(short_name or "").strip().lower()
+    if not low.startswith("gemini-"):
+        return False
+    if "generateContent" not in (methods or []):
+        return False
+    return not any(bad in low for bad in _EXCLUDED_GEMINI_MODEL_TERMS)
+
+
 def check_gemini_hybrid_health(api_key: str | None = None, timeout: int = 5) -> dict[str, Any]:
-    """Vérifie la clé API Gemini et liste les modèles compatibles `generateContent`."""
+    """Vérifie la clé API Gemini et liste les modèles compatibles chat multi-tours / outils."""
     key = (api_key or "").strip() if api_key is not None else ""
     if api_key is None:
         try:
@@ -170,21 +205,21 @@ def check_gemini_hybrid_health(api_key: str | None = None, timeout: int = 5) -> 
         )
         _raise_for_status_with_detail(resp)
         payload = resp.json()
-        excluded = ("embedding", "imagen", "veo", "tts", "aqa", "robotics")
         models: list[str] = []
         for item in payload.get("models") or []:
             raw_name = str(item.get("name") or "").strip()
             short_name = raw_name.removeprefix("models/")
             methods = item.get("supportedGenerationMethods") or []
-            if not short_name.lower().startswith("gemini-"):
-                continue
-            if "generateContent" not in methods:
-                continue
-            if any(bad in short_name.lower() for bad in excluded):
+            if not _is_chat_capable_gemini_model(short_name, methods):
                 continue
             models.append(short_name)
 
-        models_sorted = sorted(set(models))
+        unique_models = sorted(set(models))
+        rec_rank = {m.lower(): i for i, m in enumerate(RECOMMENDED_GEMINI_MODELS)}
+        models_sorted = sorted(
+            unique_models,
+            key=lambda m: (rec_rank.get(m.lower(), len(rec_rank)), m.lower()),
+        )
         return {
             "ok": True,
             "has_key": True,
@@ -202,11 +237,98 @@ def check_gemini_hybrid_health(api_key: str | None = None, timeout: int = 5) -> 
         }
 
 
+def probe_accessible_gemini_models(
+    models: list[str],
+    api_key: str | None = None,
+    timeout: int = 8,
+) -> dict[str, Any]:
+    """Teste en parallèle (micro-ping 1 token) quels modèles Gemini sont accessibles sur la clé API."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    key = (api_key or "").strip() if api_key is not None else ""
+    if api_key is None:
+        try:
+            from gemini_secret import load_gemini_api_key
+
+            key = str(load_gemini_api_key() or "").strip()
+        except Exception as exc:
+            return {
+                "ok": False,
+                "accessible": [],
+                "blocked": {},
+                "tested_count": 0,
+                "error": f"Impossible de lire la clé Gemini ({type(exc).__name__}).",
+            }
+    if not key:
+        return {
+            "ok": False,
+            "accessible": [],
+            "blocked": {},
+            "tested_count": 0,
+            "error": "Aucune clé API Gemini enregistrée.",
+        }
+
+    candidates = [str(m).strip() for m in (models or []) if str(m).strip()]
+    if not candidates:
+        return {"ok": True, "accessible": [], "blocked": {}, "tested_count": 0, "error": ""}
+
+    safe_base = validate_gemini_cloud_url(GEMINI_API_BASE_URL)
+    headers = {"Content-Type": "application/json", "x-goog-api-key": key}
+    ping_payload = {
+        "contents": [{"role": "user", "parts": [{"text": "ok"}]}],
+        "generationConfig": {"maxOutputTokens": 1},
+    }
+
+    def _probe_one(model_name: str) -> tuple[str, bool, str]:
+        url = f"{safe_base}/models/{model_name}:generateContent"
+        try:
+            resp = requests.post(url, headers=headers, json=ping_payload, timeout=timeout)
+            try:
+                if int(resp.status_code) == 200:
+                    return model_name, True, ""
+                short_err = f"HTTP {resp.status_code}"
+                try:
+                    _raise_for_status_with_detail(resp)
+                except requests.HTTPError as http_exc:
+                    short_err = str(http_exc)[:120]
+                return model_name, False, short_err
+            finally:
+                resp.close()
+        except Exception as exc:
+            return model_name, False, f"{type(exc).__name__}: {str(exc)[:100]}"
+
+    results_by_model: dict[str, tuple[bool, str]] = {}
+    with ThreadPoolExecutor(max_workers=min(6, len(candidates))) as pool:
+        for m_name, is_ok, reason in pool.map(_probe_one, candidates):
+            results_by_model[m_name] = (is_ok, reason)
+
+    accessible: list[str] = []
+    blocked: dict[str, str] = {}
+    for m_name in candidates:
+        is_ok, reason = results_by_model.get(m_name, (False, "non testé"))
+        if is_ok:
+            accessible.append(m_name)
+        else:
+            blocked[m_name] = reason
+
+    return {
+        "ok": True,
+        "accessible": accessible,
+        "blocked": blocked,
+        "tested_count": len(candidates),
+        "error": "",
+    }
+
+
 def check_backend_health(backend: str, base_url: str, timeout: int = 3) -> dict[str, Any]:
-    """Vérifie si Ollama, LM Studio ou l'API Gemini (mode hybride) répond et liste les modèles disponibles."""
+    """Vérifie si Ollama, LM Studio, l'API Gemini ou Antigravity CLI (`agy`) répond et liste les modèles disponibles."""
     backend_norm = (backend or "ollama").strip().lower()
     if backend_norm == "gemini_hybrid":
         return check_gemini_hybrid_health(timeout=max(timeout, 5))
+    if backend_norm == "antigravity_cli":
+        from contract_ai_advisor import check_antigravity_cli_health
+
+        return check_antigravity_cli_health(timeout=max(timeout, 20))
 
     try:
         safe_url = validate_localhost_url(base_url)
@@ -1109,6 +1231,149 @@ def _chat_gemini_hybrid(
     }
 
 
+_AGY_TOOL_CALLS_BLOCK_RE = re.compile(
+    r"```json_tool_calls\s*(\[.*?\]|\{.*?\})\s*```",
+    re.DOTALL | re.IGNORECASE,
+)
+
+
+def _format_tools_catalog_for_agy(tools: list[dict[str, Any]]) -> str:
+    """Formate un catalogue compact des outils CLI locaux `suivi_*` pour Antigravity CLI."""
+    lines: list[str] = []
+    for t in tools or []:
+        fn = t.get("function") or {}
+        name = str(fn.get("name") or "").strip()
+        if not name:
+            continue
+        desc = " ".join(str(fn.get("description") or "").split())
+        if len(desc) > 220:
+            desc = desc[:217].rstrip() + "..."
+        props = (fn.get("parameters") or {}).get("properties") or {}
+        req = set((fn.get("parameters") or {}).get("required") or [])
+        params_desc: list[str] = []
+        for p_name, p_schema in props.items():
+            p_type = str((p_schema or {}).get("type") or "any")
+            star = "*" if p_name in req else ""
+            params_desc.append(f"{p_name}{star}: {p_type}")
+        sig = ", ".join(params_desc)
+        lines.append(f"- `{name}({sig})`: {desc}")
+    return "\n".join(lines)
+
+
+def _parse_agy_tool_calls(raw_text: str, valid_tool_names: set[str]) -> list[dict[str, Any]]:
+    """Extrait les appels d'outils `suivi_*` retournés dans un bloc `json_tool_calls` (ou en repli inline)."""
+    text = str(raw_text or "")
+    parsed_calls: list[dict[str, Any]] = []
+    match = _AGY_TOOL_CALLS_BLOCK_RE.search(text)
+    if match:
+        try:
+            obj = json.loads(match.group(1))
+        except json.JSONDecodeError:
+            obj = None
+        items = obj if isinstance(obj, list) else ([obj] if isinstance(obj, dict) else [])
+        for idx, item in enumerate(items):
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or item.get("tool") or "").strip()
+            if not name or name not in valid_tool_names:
+                continue
+            raw_args = item.get("arguments")
+            if raw_args is None:
+                raw_args = item.get("args")
+            parsed_calls.append(
+                {
+                    "id": f"call_{idx}_{uuid.uuid4().hex[:6]}",
+                    "name": name,
+                    "arguments": _parse_tool_arguments(raw_args),
+                }
+            )
+        if parsed_calls:
+            return parsed_calls
+    return _extract_inline_tool_calls(text, valid_tool_names)
+
+
+def _chat_antigravity_cli_agent(
+    model: str,
+    system_prompt: str,
+    transcript_entries: list[dict[str, Any]],
+    tools: list[dict[str, Any]],
+    *,
+    step: int = 1,
+    timeout: int = 180,
+    on_event: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """Appelle `agy` isolé (dossier temporaire vide, `--sandbox`) avec un protocole d'outils `json_tool_calls`."""
+    from contract_ai_advisor import _call_antigravity_cli
+
+    catalog = _format_tools_catalog_for_agy(tools)
+    agy_sys = (
+        f"{str(system_prompt or '').strip()}\n\n"
+        "### PROTOCOLE D'EXÉCUTION DES OUTILS LOCAUX (STRICT)\n"
+        "- Tu n'as AUCUN accès aux outils système (fichiers, terminal, web) : ne les appelle JAMAIS.\n"
+        "- Pour exécuter une action locale de l'application Suivi AV/PER, réponds **UNIQUEMENT** par un bloc "
+        "de code exactement au format suivant (sans texte parasite autour) :\n"
+        "```json_tool_calls\n"
+        '[{"name": "nom_outil", "arguments": {"param": "valeur"}}]\n'
+        "```\n"
+        "- Tu peux appeler plusieurs outils en parallèle dans le tableau.\n"
+        "- Une fois que tu disposes de tous les résultats d'outils nécessaires (ou si aucun outil n'est requis), "
+        "réponds directement en français clair et structuré (Markdown) **SANS** bloc `json_tool_calls`.\n"
+        "- Utilise strictement les pseudonymes (`CLIENT_NNN`, `CTR_NNN`) dans tes arguments d'outils et tes réponses.\n\n"
+        "### CATALOGUE DES OUTILS `suivi_*` DISPONIBLES\n"
+        f"{catalog}"
+    )
+
+    conv_blocks: list[str] = []
+    for entry in transcript_entries or []:
+        role = str(entry.get("role") or "").strip().lower()
+        content = str(entry.get("content") or "").strip()
+        if role == "user" and content:
+            conv_blocks.append(f"[UTILISATEUR]\n{content}")
+        elif role == "assistant" and content:
+            conv_blocks.append(f"[ASSISTANT]\n{content}")
+        elif role == "tool" and content:
+            t_name = str(entry.get("name") or "outil").strip()
+            conv_blocks.append(f"[RÉSULTAT OUTIL {t_name}]\n{content}")
+    agy_user = "\n\n---\n\n".join(conv_blocks)
+
+    t0 = time.monotonic()
+    res = _call_antigravity_cli(model, agy_sys, agy_user, timeout=timeout)
+    elapsed_s = round(time.monotonic() - t0, 2)
+
+    raw_content = str(res.get("content") or "")
+    tool_calls = _parse_agy_tool_calls(raw_content, set(TOOL_SPECS_BY_NAME.keys()))
+    visible_content = "" if tool_calls else raw_content.strip()
+    if visible_content:
+        _emit_event(
+            on_event,
+            {
+                "type": "content_delta",
+                "step": step,
+                "delta": visible_content,
+            },
+        )
+
+    raw_m = res.get("metrics") or {}
+    prompt_tokens = int(raw_m.get("prompt_tokens") or 0)
+    eval_tokens = int(raw_m.get("output_tokens") or 0)
+    api_dur = float(raw_m.get("duration_seconds") or elapsed_s)
+    tok_per_s = _compute_tok_per_s(eval_tokens, None, api_dur or elapsed_s)
+
+    return {
+        "content": visible_content,
+        "thinking": "",
+        "tool_calls": tool_calls,
+        "raw_text": raw_content,
+        "metrics": {
+            "elapsed_s": round(api_dur, 2) if api_dur > 0 else elapsed_s,
+            "prompt_tokens": prompt_tokens,
+            "eval_tokens": eval_tokens,
+            "tok_per_s": tok_per_s,
+            "thinking_truncated": False,
+        },
+    }
+
+
 def run_agent_turn(
     *,
     backend: str,
@@ -1130,33 +1395,47 @@ def run_agent_turn(
     on_tool_event: Callable[[dict[str, Any]], None] | None = None,
     on_event: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
-    """Exécute un tour complet d'agent local ou hybride (Sas RGPD local → API Gemini)."""
+    """Exécute un tour complet d'agent local ou hybride (Sas RGPD local → API Gemini ou Antigravity CLI `agy`)."""
     turn_t0 = time.monotonic()
     backend_norm = (backend or "ollama").strip().lower()
-    is_hybrid = backend_norm == "gemini_hybrid"
+    is_gemini_hybrid = backend_norm == "gemini_hybrid"
+    is_agy = backend_norm == "antigravity_cli"
+    is_hybrid = is_gemini_hybrid or is_agy
     tools = get_openai_tool_schemas()
 
     gw: Any | None = None
     resolved_api_key = ""
+    safe_url = ""
     privacy_report: dict[str, Any] | None = None
     effective_anonymize = bool(anonymize)
     hybrid_system_prompt = SYSTEM_PROMPT_HYBRID
     skill_loaded = False
+    gemini_contents: list[dict[str, Any]] = []
+    agy_transcript: list[dict[str, Any]] = []
+    llm_messages: list[dict[str, Any]] = []
 
     if is_hybrid:
-        from hybrid_privacy_gateway import DeanonymizeStreamFilter, HybridPrivacyGateway
+        from hybrid_privacy_gateway import (
+            DeanonymizeStreamFilter,
+            HybridPrivacyGateway,
+            _count_mask_tokens,
+        )
 
-        safe_url = validate_gemini_cloud_url(base_url or GEMINI_API_BASE_URL)
-        resolved_api_key = (api_key or "").strip()
-        if not resolved_api_key:
-            from gemini_secret import load_gemini_api_key
+        if is_gemini_hybrid:
+            safe_url = validate_gemini_cloud_url(base_url or GEMINI_API_BASE_URL)
+            resolved_api_key = (api_key or "").strip()
+            if not resolved_api_key:
+                from gemini_secret import load_gemini_api_key
 
-            resolved_api_key = str(load_gemini_api_key() or "").strip()
-        if not resolved_api_key:
-            raise ValueError(
-                "Aucune clé API Gemini enregistrée dans le coffre chiffré local. "
-                "Renseignez votre clé dans « Moteur & RGPD »."
-            )
+                resolved_api_key = str(load_gemini_api_key() or "").strip()
+            if not resolved_api_key:
+                raise ValueError(
+                    "Aucune clé API Gemini enregistrée dans le coffre chiffré local. "
+                    "Renseignez votre clé dans « Moteur & RGPD »."
+                )
+        else:
+            safe_url = "antigravity-cli://local"
+
         gw = gateway if gateway is not None else HybridPrivacyGateway(demo_mode=demo_mode)
         effective_anonymize = True
         hybrid_system_prompt, skill_loaded = load_hybrid_system_prompt()
@@ -1164,7 +1443,7 @@ def run_agent_turn(
         anon_history = gw.pseudonymize_messages((history_messages or [])[-12:])
         anon_user_text, prompt_stats = gw.pseudonymize_text(user_text)
         privacy_report = {
-            "mode": "gemini_hybrid",
+            "mode": backend_norm,
             "anonymized_prompt": anon_user_text,
             "clients_masked": prompt_stats["clients_masked"],
             "contracts_masked": prompt_stats["contracts_masked"],
@@ -1176,19 +1455,24 @@ def run_agent_turn(
         }
         _emit_event(on_event, {"type": "privacy_ready", "report": privacy_report})
 
-        gemini_contents: list[dict[str, Any]] = []
-        for hm in anon_history:
-            role = str(hm.get("role") or "").strip()
-            content = str(hm.get("content") or "").strip()
-            if role in {"user", "assistant"} and content:
-                gemini_contents.append(
-                    {"role": "model" if role == "assistant" else "user", "parts": [{"text": content}]}
-                )
-        gemini_contents.append({"role": "user", "parts": [{"text": anon_user_text}]})
-        llm_messages = []
+        if is_agy:
+            for hm in anon_history:
+                role = str(hm.get("role") or "").strip()
+                content = str(hm.get("content") or "").strip()
+                if role in {"user", "assistant"} and content:
+                    agy_transcript.append({"role": role, "content": content})
+            agy_transcript.append({"role": "user", "content": anon_user_text})
+        else:
+            for hm in anon_history:
+                role = str(hm.get("role") or "").strip()
+                content = str(hm.get("content") or "").strip()
+                if role in {"user", "assistant"} and content:
+                    gemini_contents.append(
+                        {"role": "model" if role == "assistant" else "user", "parts": [{"text": content}]}
+                    )
+            gemini_contents.append({"role": "user", "parts": [{"text": anon_user_text}]})
     else:
         safe_url = validate_localhost_url(base_url)
-        gemini_contents = []
         llm_messages = [{"role": "system", "content": SYSTEM_PROMPT_LOCAL}]
         # Conserver au plus les 12 derniers messages textuels pour préserver la RAM sur M1 16 Go
         for hm in (history_messages or [])[-12:]:
@@ -1212,6 +1496,14 @@ def run_agent_turn(
     last_tok_per_s = 0.0
     any_thinking_truncated = False
 
+    tool_payloads_sent: list[dict[str, Any]] = []
+    tools_client_tokens = 0
+    tools_contract_tokens = 0
+    tools_pattern_masks = 0
+    raw_anon_reply = ""
+    resp_c_tok = 0
+    resp_ctr_tok = 0
+
     for step_idx in range(max_steps):
         step_num = step_idx + 1
         _emit_event(
@@ -1221,11 +1513,20 @@ def run_agent_turn(
                 "step": step_num,
                 "max_steps": max_steps,
                 "model": model,
-                "num_messages": len(gemini_contents) if is_hybrid else len(llm_messages),
+                "num_messages": len(agy_transcript) if is_agy else (len(gemini_contents) if is_gemini_hybrid else len(llm_messages)),
             },
         )
 
-        if is_hybrid:
+        if is_agy:
+            reply = _chat_antigravity_cli_agent(
+                model,
+                hybrid_system_prompt,
+                agy_transcript,
+                tools,
+                step=step_num,
+                on_event=on_event,
+            )
+        elif is_gemini_hybrid:
             reply = _chat_gemini_hybrid(
                 safe_url,
                 resolved_api_key,
@@ -1297,6 +1598,8 @@ def run_agent_turn(
         if not tool_calls:
             final_content = _strip_think_tags(reply["content"])
             if is_hybrid and gw is not None and final_content:
+                raw_anon_reply = final_content
+                resp_c_tok, resp_ctr_tok, _ = _count_mask_tokens(raw_anon_reply)
                 final_content = gw.deanonymize_text(final_content)
             if not final_content and rm.get("thinking_truncated"):
                 final_content = (
@@ -1309,7 +1612,19 @@ def run_agent_turn(
             break
 
         # Ajouter le message assistant avec tool_calls au contexte courant
-        if is_hybrid:
+        if is_agy:
+            agy_transcript.append(
+                {
+                    "role": "assistant",
+                    "content": "```json_tool_calls\n"
+                    + json.dumps(
+                        [{"name": tc["name"], "arguments": tc["arguments"]} for tc in tool_calls],
+                        ensure_ascii=False,
+                    )
+                    + "\n```",
+                }
+            )
+        elif is_gemini_hybrid:
             gemini_contents.append({"role": "model", "parts": reply.get("raw_model_parts") or []})
         elif backend_norm == "ollama":
             llm_messages.append(
@@ -1430,15 +1745,40 @@ def run_agent_turn(
                 }
 
             if is_hybrid and gw is not None:
-                # Défense en profondeur : repasser le résumé d'outil par le sas RGPD avant envoi à Gemini
+                # Défense en profondeur : repasser le résumé d'outil par le sas RGPD avant envoi au modèle cloud
                 safe_summary, _ = gw.pseudonymize_text(result["llm_summary"])
-                fn_resp_payload: dict[str, Any] = {
-                    "name": tc["name"],
-                    "response": {"output": safe_summary},
-                }
-                if tc.get("raw_id"):
-                    fn_resp_payload["id"] = tc["raw_id"]
-                gemini_fn_responses.append({"functionResponse": fn_resp_payload})
+                c_tok, ctr_tok, p_tok = _count_mask_tokens(safe_summary)
+                tools_client_tokens += c_tok
+                tools_contract_tokens += ctr_tok
+                tools_pattern_masks += p_tok
+                tool_payloads_sent.append(
+                    {
+                        "step": step_num,
+                        "tool_name": tc["name"],
+                        "client_tokens": c_tok,
+                        "contract_tokens": ctr_tok,
+                        "pattern_masks": p_tok,
+                        "payload_chars": len(safe_summary),
+                        "payload_preview": safe_summary[:1800]
+                        + ("\n… [tronqué]" if len(safe_summary) > 1800 else ""),
+                    }
+                )
+                if is_agy:
+                    agy_transcript.append(
+                        {
+                            "role": "tool",
+                            "name": tc["name"],
+                            "content": safe_summary,
+                        }
+                    )
+                else:
+                    fn_resp_payload: dict[str, Any] = {
+                        "name": tc["name"],
+                        "response": {"output": safe_summary},
+                    }
+                    if tc.get("raw_id"):
+                        fn_resp_payload["id"] = tc["raw_id"]
+                    gemini_fn_responses.append({"functionResponse": fn_resp_payload})
             else:
                 tool_msg: dict[str, Any] = {
                     "role": "tool",
@@ -1450,7 +1790,7 @@ def run_agent_turn(
                     tool_msg["tool_call_id"] = tc["id"]
                 llm_messages.append(tool_msg)
 
-        if is_hybrid and gemini_fn_responses:
+        if is_gemini_hybrid and gemini_fn_responses:
             gemini_contents.append({"role": "user", "parts": gemini_fn_responses})
     else:
         final_content = (
@@ -1458,7 +1798,30 @@ def run_agent_turn(
             or "J'ai atteint la limite d'étapes d'outils pour ce tour. Vous pouvez préciser votre demande pour continuer."
         )
         if is_hybrid and gw is not None and final_content:
+            raw_anon_reply = final_content
+            resp_c_tok, resp_ctr_tok, _ = _count_mask_tokens(raw_anon_reply)
             final_content = gw.deanonymize_text(final_content)
+
+    if is_hybrid and privacy_report is not None:
+        privacy_report.update(
+            {
+                "tools_sent_count": len(tool_payloads_sent),
+                "tools_client_tokens": tools_client_tokens,
+                "tools_contract_tokens": tools_contract_tokens,
+                "tools_pattern_masks": tools_pattern_masks,
+                "response_client_tokens_restored": resp_c_tok,
+                "response_contract_tokens_restored": resp_ctr_tok,
+                "total_pseudonyms_exchanged": (
+                    int(privacy_report.get("total_replacements") or 0)
+                    + tools_client_tokens
+                    + tools_contract_tokens
+                    + tools_pattern_masks
+                ),
+                "tool_payloads_sent": tool_payloads_sent,
+                "anonymized_reply_preview": raw_anon_reply[:1800]
+                + ("\n… [tronqué]" if len(raw_anon_reply) > 1800 else ""),
+            }
+        )
 
     total_elapsed_s = round(time.monotonic() - turn_t0, 2)
     avg_tok_per_s = last_tok_per_s
@@ -1518,7 +1881,8 @@ class ConversationStore:
                     updated_at TEXT NOT NULL,
                     backend TEXT,
                     model TEXT,
-                    demo_mode INTEGER DEFAULT 0
+                    demo_mode INTEGER DEFAULT 0,
+                    pinned INTEGER DEFAULT 0
                 );
                 CREATE TABLE IF NOT EXISTS messages (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1552,6 +1916,13 @@ class ConversationStore:
             if "privacy_report_json" not in cols:
                 conn.execute("ALTER TABLE messages ADD COLUMN privacy_report_json TEXT")
 
+            conv_cols = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(conversations)").fetchall()
+            }
+            if "pinned" not in conv_cols:
+                conn.execute("ALTER TABLE conversations ADD COLUMN pinned INTEGER DEFAULT 0")
+
     def create_conversation(
         self,
         title: str = "Nouvelle conversation",
@@ -1583,14 +1954,14 @@ class ConversationStore:
                     FROM conversations c
                     LEFT JOIN messages m ON m.conversation_id = c.id
                     WHERE c.title LIKE ? OR m.content LIKE ?
-                    ORDER BY c.updated_at DESC
+                    ORDER BY COALESCE(c.pinned, 0) DESC, c.updated_at DESC
                     LIMIT ?
                     """,
                     (pattern, pattern, int(limit)),
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT * FROM conversations ORDER BY updated_at DESC LIMIT ?",
+                    "SELECT * FROM conversations ORDER BY COALESCE(pinned, 0) DESC, updated_at DESC LIMIT ?",
                     (int(limit),),
                 ).fetchall()
         return [dict(r) for r in rows]
@@ -1700,6 +2071,22 @@ class ConversationStore:
                 "UPDATE conversations SET title = ?, updated_at = ? WHERE id = ?",
                 (title[:120], _utc_now_iso(), conversation_id),
             )
+
+    def toggle_pin_conversation(self, conversation_id: str) -> bool:
+        """Inverse l'état d'épinglage d'une conversation sans modifier ses messages."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT COALESCE(pinned, 0) AS pinned FROM conversations WHERE id = ?",
+                (conversation_id,),
+            ).fetchone()
+            if row is None:
+                return False
+            new_val = 0 if int(row["pinned"]) else 1
+            conn.execute(
+                "UPDATE conversations SET pinned = ? WHERE id = ?",
+                (new_val, conversation_id),
+            )
+            return bool(new_val)
 
     def delete_conversation(self, conversation_id: str) -> None:
         with self._connect() as conn:

@@ -13,6 +13,7 @@ import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any, Callable
 from urllib.parse import parse_qs, urljoin, urlparse
 
 import requests
@@ -1546,6 +1547,1011 @@ def _resolve_quantalys_products(
         "resolved_funds": resolved_funds,
         "alias_mappings": alias_mappings,
         "unresolved_funds": unresolved_funds,
+    }
+
+
+def _classify_quantalys_doc_type(label: str, filename: str = "") -> str:
+    """Classe un lien documentaire Quantalys en `reporting|dic|prospectus|termsheet|sfdr|autre`."""
+    blob = f"{label or ''} {filename or ''}".lower()
+    if "sfdr" in blob:
+        return "sfdr"
+    if "reporting" in blob or "factsheet" in blob or "mensuel" in blob:
+        return "reporting"
+    if re.search(r"\b(dic|kid|dici|kiid)\b", blob) or blob.startswith("kid_") or "_kid_" in blob:
+        return "dic"
+    if "prospectus" in blob:
+        return "prospectus"
+    if "termsheet" in blob or "term sheet" in blob or "brochure" in blob:
+        return "termsheet"
+    return "autre"
+
+
+def fetch_quantalys_product_documents_links(
+    sess: requests.Session,
+    id_produit: int,
+    timeout: int = 30,
+) -> list[dict]:
+    """Récupère les liens PDF (`/Produit/Post/DownloadDocument?...`) sur la fiche produit Optimiz-Portfolio."""
+    import html as html_lib
+    from urllib.parse import parse_qs, urlparse
+
+    resp = None
+    for attempt in range(2):
+        try:
+            resp = sess.get(
+                f"{QUANTALYS_BASE_URL}/Produit/{int(id_produit)}",
+                headers={"Referer": QUANTALYS_STELLIUM_URL},
+                timeout=timeout,
+            )
+            resp.raise_for_status()
+            break
+        except requests.RequestException:
+            if attempt == 0:
+                time.sleep(1.5)
+                continue
+            raise
+    assert resp is not None
+
+    links: list[dict] = []
+    seen_keys: set[str] = set()
+    pattern = re.compile(
+        r'<a[^>]+href=["\']([^"\']*/Produit/Post/DownloadDocument[^"\']*)["\'][^>]*>(.*?)</a>',
+        re.S | re.I,
+    )
+    for raw_href, raw_label in pattern.findall(resp.text):
+        href = html_lib.unescape(raw_href).strip()
+        full_url = href if href.startswith("http") else f"{QUANTALYS_BASE_URL}{href}"
+        label = " ".join(re.sub(r"<[^>]+>", " ", html_lib.unescape(raw_label)).split()).strip()
+        qs = parse_qs(urlparse(full_url).query)
+        doc_uuid = str((qs.get("documentName") or [""])[0]).strip().upper()
+        subfolder = str((qs.get("subFolder") or [""])[0]).strip()
+        dl_filename = str((qs.get("downloadFileName") or [""])[0]).strip()
+        dedup_key = doc_uuid or full_url
+        if dedup_key in seen_keys:
+            continue
+        seen_keys.add(dedup_key)
+        links.append(
+            {
+                "label": label,
+                "doc_type": _classify_quantalys_doc_type(label, dl_filename),
+                "document_uuid": doc_uuid,
+                "subfolder": subfolder,
+                "download_filename": dl_filename or f"{label or 'document'}.pdf",
+                "url": full_url,
+            }
+        )
+    return links
+
+
+def download_quantalys_document_pdf(
+    sess: requests.Session,
+    url: str,
+    timeout: int = 45,
+) -> bytes:
+    """Télécharge un PDF depuis Quantalys Optimiz-Portfolio et vérifie sa signature `%PDF`."""
+    resp = None
+    for attempt in range(2):
+        try:
+            resp = sess.get(
+                url,
+                headers={
+                    "Referer": QUANTALYS_STELLIUM_URL,
+                    "Accept": "application/pdf,*/*;q=0.8",
+                },
+                timeout=timeout,
+            )
+            resp.raise_for_status()
+            break
+        except requests.RequestException:
+            if attempt == 0:
+                time.sleep(1.5)
+                continue
+            raise
+    assert resp is not None
+    content = resp.content or b""
+    if not content.startswith(b"%PDF"):
+        ct = resp.headers.get("Content-Type", "")
+        raise ValueError(f"Réponse non PDF reçue depuis Quantalys (Content-Type={ct}, {len(content)} octets).")
+    return content
+
+
+def sync_fund_documents_from_quantalys(
+    username: str,
+    password: str,
+    funds: list[dict],
+    doc_types: tuple[str, ...] | list[str] = ("reporting", "dic", "prospectus", "termsheet"),
+    progress_callback: Callable[[int, int, str], None] | None = None,
+    timeout: int = 45,
+) -> dict:
+    """Télécharge et archive avec historique les Reportings / DIC / Prospectus / TermSheets depuis Optimiz-Portfolio."""
+    from datetime import datetime
+    from fonds_documents_utils import (
+        DEFAULT_SYNC_DOC_TYPES,
+        archive_fund_document_bytes,
+        has_quantalys_uuid,
+        load_documents_index,
+        save_documents_index,
+        touch_existing_document,
+    )
+
+    wanted_types = [str(t).strip().lower() for t in (doc_types or DEFAULT_SYNC_DOC_TYPES) if str(t).strip()]
+    wanted_set = set(wanted_types)
+
+    target_funds: list[dict] = []
+    listes_by_isin: dict[str, list[str]] = {}
+    for item in funds or []:
+        if not isinstance(item, dict):
+            continue
+        isin = str(item.get("Code ISIN") or item.get("code_isin") or item.get("isin") or "").strip().upper()
+        if not isin:
+            continue
+        nom = str(item.get("Nom") or item.get("support") or item.get("nom") or isin).strip()
+        typ = str(item.get("Type") or item.get("type") or "OPC").strip()
+        listes_val = item.get("listes") or []
+        if isinstance(listes_val, str):
+            listes_val = [listes_val]
+        existing_ls = listes_by_isin.setdefault(isin, [])
+        for l_name in listes_val:
+            lc = str(l_name or "").strip()
+            if lc and lc not in existing_ls:
+                existing_ls.append(lc)
+        if not any(f["code_isin"] == isin for f in target_funds):
+            target_funds.append({"code_isin": isin, "support": nom, "type": typ})
+
+    if not target_funds:
+        return {
+            "funds_total": 0,
+            "funds_resolved": 0,
+            "funds_unresolved": 0,
+            "unresolved_funds": [],
+            "downloaded_new": 0,
+            "unchanged": 0,
+            "unavailable": 0,
+            "errors_count": 0,
+            "errors": [],
+            "details": [],
+        }
+
+    total_steps = len(target_funds) + 2
+    if progress_callback:
+        progress_callback(1, total_steps, "Authentification CAS sur Quantalys Optimiz-Portfolio…")
+    sess = authenticate_quantalys(username, password, timeout=min(timeout, 35))
+
+    if progress_callback:
+        progress_callback(2, total_steps, f"Résolution de {len(target_funds)} support(s) dans Quantalys…")
+    resolved = _resolve_quantalys_products(sess, target_funds, timeout=timeout)
+    resolved_funds = resolved.get("resolved_funds") or []
+    unresolved_funds = resolved.get("unresolved_funds") or []
+
+    index_data = load_documents_index()
+    downloaded_new = 0
+    unchanged = 0
+    unavailable = 0
+    errors: list[dict] = []
+    details: list[dict] = []
+
+    for idx_f, rf in enumerate(resolved_funds, start=1):
+        isin_p = str(rf.get("code_isin_portefeuille") or "").strip().upper()
+        fund_name = str(rf.get("support_portefeuille") or rf.get("nom_quantalys") or isin_p).strip()
+        pid = int(rf["id_produit"])
+        fund_listes = listes_by_isin.get(isin_p, [])
+        if progress_callback:
+            progress_callback(idx_f + 2, total_steps, f"{idx_f}/{len(resolved_funds)} — {fund_name} ({isin_p})")
+
+        try:
+            doc_links = fetch_quantalys_product_documents_links(sess, pid, timeout=timeout)
+        except Exception as exc:
+            err_msg = f"{type(exc).__name__}: {exc}"
+            errors.append({"isin": isin_p, "fund_name": fund_name, "doc_type": "*", "error": err_msg})
+            details.append(
+                {
+                    "ISIN": isin_p,
+                    "Fonds": fund_name,
+                    "Type doc": "—",
+                    "Statut": "Erreur",
+                    "Détail": err_msg,
+                }
+            )
+            continue
+
+        found_by_type: dict[str, list[dict]] = {}
+        for lnk in doc_links:
+            dt = str(lnk.get("doc_type") or "")
+            if dt in wanted_set:
+                found_by_type.setdefault(dt, []).append(lnk)
+
+        for dt in wanted_types:
+            candidates = found_by_type.get(dt) or []
+            if not candidates:
+                unavailable += 1
+                details.append(
+                    {
+                        "ISIN": isin_p,
+                        "Fonds": fund_name,
+                        "Type doc": dt.upper(),
+                        "Statut": "Indisponible",
+                        "Détail": "Non fourni sur Optimiz-Portfolio",
+                    }
+                )
+                continue
+
+            for lnk in candidates:
+                doc_uuid = str(lnk.get("document_uuid") or "").strip().upper()
+                existing = has_quantalys_uuid(index_data, isin_p, dt, doc_uuid)
+                if existing is not None:
+                    touch_existing_document(
+                        index_data,
+                        existing,
+                        listes=fund_listes,
+                        quantalys_uuid=doc_uuid,
+                        save=False,
+                    )
+                    unchanged += 1
+                    details.append(
+                        {
+                            "ISIN": isin_p,
+                            "Fonds": fund_name,
+                            "Type doc": dt.upper(),
+                            "Statut": "Déjà archivé",
+                            "Détail": f"{existing.get('doc_date')} ({existing.get('pages')} p.)",
+                        }
+                    )
+                    continue
+
+                try:
+                    pdf_bytes = download_quantalys_document_pdf(sess, lnk["url"], timeout=timeout)
+                    arch_res = archive_fund_document_bytes(
+                        pdf_bytes,
+                        isin=isin_p,
+                        fund_name=fund_name,
+                        doc_type=dt,
+                        download_filename=lnk.get("download_filename") or f"{dt}_{isin_p}.pdf",
+                        source="quantalys",
+                        quantalys_id=pid,
+                        quantalys_uuid=doc_uuid,
+                        quantalys_subfolder=lnk.get("subfolder") or "",
+                        label_source=lnk.get("label") or "",
+                        listes=fund_listes,
+                        index_data=index_data,
+                        save_index=False,
+                    )
+                    entry = arch_res["entry"]
+                    if arch_res["status"] == "archived":
+                        downloaded_new += 1
+                        details.append(
+                            {
+                                "ISIN": isin_p,
+                                "Fonds": fund_name,
+                                "Type doc": dt.upper(),
+                                "Statut": "Nouveau archivé",
+                                "Détail": f"{entry.get('doc_date')} — {entry.get('pages')} p. ({entry.get('size_bytes', 0) // 1024} Ko)",
+                            }
+                        )
+                    else:
+                        unchanged += 1
+                        details.append(
+                            {
+                                "ISIN": isin_p,
+                                "Fonds": fund_name,
+                                "Type doc": dt.upper(),
+                                "Statut": "Déjà archivé (contenu identique)",
+                                "Détail": f"{entry.get('doc_date')} ({entry.get('pages')} p.)",
+                            }
+                        )
+                except Exception as exc:
+                    err_msg = f"{type(exc).__name__}: {exc}"
+                    errors.append({"isin": isin_p, "fund_name": fund_name, "doc_type": dt, "error": err_msg})
+                    details.append(
+                        {
+                            "ISIN": isin_p,
+                            "Fonds": fund_name,
+                            "Type doc": dt.upper(),
+                            "Statut": "Erreur",
+                            "Détail": err_msg,
+                        }
+                    )
+
+    for uf in unresolved_funds:
+        details.append(
+            {
+                "ISIN": str(uf.get("code_isin") or "").upper(),
+                "Fonds": str(uf.get("support") or ""),
+                "Type doc": "—",
+                "Statut": "Non résolu",
+                "Détail": str(uf.get("raison") or "Introuvable sur Quantalys"),
+            }
+        )
+
+    index_data["last_sync_at"] = datetime.now().replace(microsecond=0).isoformat()
+    save_documents_index(index_data)
+
+    return {
+        "funds_total": len(target_funds),
+        "funds_resolved": len(resolved_funds),
+        "funds_unresolved": len(unresolved_funds),
+        "unresolved_funds": unresolved_funds,
+        "downloaded_new": downloaded_new,
+        "unchanged": unchanged,
+        "unavailable": unavailable,
+        "errors_count": len(errors),
+        "errors": errors,
+        "details": details,
+        "last_sync_at": index_data["last_sync_at"],
+    }
+
+
+_COMPO_TYPE_MAP: dict[int, str] = {
+    1: "geographie_actions",
+    2: "secteurs_actions",
+    3: "capitalisations_actions",
+    6: "styles_actions",
+    10: "geographie_obligations",
+    4: "duree_obligations",
+    5: "notations_obligations",
+    8: "emetteurs_obligations",
+    7: "decompo_classes",
+}
+
+_PORTFOLIO_COLLAPSE_MAP: dict[str, str] = {
+    "collapse_action_DecompoDetail_geo": "geographie_actions",
+    "collapse_action_DecompoDetail_secteur": "secteurs_actions",
+    "collapse_action_DecompoDetail_capi": "capitalisations_actions",
+    "collapse_action_DecompoDetail_style": "styles_actions",
+    "collapse_obligation_DecompoDetail_geo": "geographie_obligations",
+    "collapse_obligation_DecompoDetail_devises": "devises",
+    "collapse_obligation_DecompoDetail_duree": "duree_obligations",
+    "collapse_obligation_DecompoDetail_emetteur": "emetteurs_obligations",
+    "collapse_obligation_DecompoDetail_notes": "notations_obligations",
+}
+
+
+def _http_with_retry(fn: Callable[[], requests.Response]) -> requests.Response:
+    """Exécute un appel HTTP avec 1 nouvelle tentative sur erreur réseau transitoire."""
+    last_exc: Exception | None = None
+    for attempt in range(2):
+        try:
+            resp = fn()
+            resp.raise_for_status()
+            return resp
+        except requests.RequestException as exc:
+            last_exc = exc
+            if attempt == 0:
+                time.sleep(1.5)
+                continue
+            raise
+    assert last_exc is not None
+    raise last_exc
+
+
+def _parse_pct_value(raw: Any) -> float | None:
+    if raw is None:
+        return None
+    s = str(raw).replace("\xa0", " ").replace("\u202f", " ").replace("%", "").strip()
+    s = s.replace(",", ".")
+    if not s or s in ("-", "—", "N/A", "NaN"):
+        return None
+    try:
+        v = float(s)
+    except ValueError:
+        return None
+    if v != v:  # NaN
+        return None
+    return round(v, 2)
+
+
+def _extract_currency_code(raw_devise_text: str) -> str:
+    txt = str(raw_devise_text or "").upper()
+    m = re.search(r"\b(EUR|USD|GBP|CHF|JPY|CAD|AUD|SEK|NOK|DKK|HKD|SGD|CNY|BRL|MXN|PLN|CZK|ZAR)\b", txt)
+    return m.group(1) if m else ""
+
+
+def _norm_fund_name_key(name: str) -> str:
+    t = unicodedata.normalize("NFKD", str(name or "")).encode("ascii", "ignore").decode("ascii").lower()
+    return re.sub(r"[^a-z0-9]+", " ", t).strip()
+
+
+def fetch_quantalys_fund_profile_and_exposures(
+    sess: requests.Session,
+    id_produit: int,
+    timeout: int = 30,
+) -> dict:
+    """Récupère SRI DIC, devise de cotation, frais courants PRIIPs, expositions détaillées et Top 10 d'un fonds."""
+    pid = int(id_produit)
+    base_headers = {"Referer": f"{QUANTALYS_BASE_URL}/Produit/{pid}"}
+    ajax_headers = {"X-Requested-With": "XMLHttpRequest", "Referer": f"{QUANTALYS_BASE_URL}/Fonds/Composition/{pid}"}
+
+    out: dict = {
+        "id_produit": pid,
+        "type_fonds": "",
+        "sri_dic": None,
+        "devise_cotation": "",
+        "frais_courants_priips_pct": None,
+        "exposures": {},
+        "exposures_dates": {},
+        "top_holdings": [],
+        "holdings_date": "",
+        "source_url": f"{QUANTALYS_BASE_URL}/Produit/{pid}",
+    }
+
+    # 1. Fiche produit principale (/Produit/{pid} -> /Fonds/{pid} ou autre)
+    r_prod = _http_with_retry(
+        lambda: sess.get(f"{QUANTALYS_BASE_URL}/Produit/{pid}", headers={"Referer": QUANTALYS_STELLIUM_URL}, timeout=timeout)
+    )
+    out["source_url"] = r_prod.url
+    m_sri = re.search(r"indic-srri-selected[^>]*>\s*(\d)\s*<", r_prod.text, re.I)
+    if m_sri:
+        val = int(m_sri.group(1))
+        if 1 <= val <= 7:
+            out["sri_dic"] = val
+
+    m_dev = re.search(r"devise-value[^>]*>([^<]+)<", r_prod.text, re.I)
+    if m_dev:
+        out["devise_cotation"] = _extract_currency_code(html_lib.unescape(m_dev.group(1)))
+
+    m_fc = re.search(r"Frais courants PRIIPS.{0,400}?(\d+[,.]\d+)\s*%", r_prod.text, re.S | re.I)
+    if m_fc:
+        out["frais_courants_priips_pct"] = _parse_pct_value(m_fc.group(1))
+
+    # Seuls les OPCVM (/Fonds/) exposent l'onglet Composition AJAX
+    if "/Fonds/" not in r_prod.url:
+        return out
+
+    # 2. Onglet Composition pour lire sTypeFonds
+    try:
+        r_comp = _http_with_retry(
+            lambda: sess.get(f"{QUANTALYS_BASE_URL}/Fonds/Composition/{pid}", headers=base_headers, timeout=timeout)
+        )
+        m_tf = re.search(r'id=["\']sTypeFonds["\'][^>]*value=["\']([^"\']*)["\']', r_comp.text, re.I)
+        if m_tf:
+            out["type_fonds"] = m_tf.group(1).strip().upper()
+    except Exception:
+        return out
+
+    tf = out["type_fonds"]
+    if tf == "ACTION":
+        type_codes = (1, 2, 3, 6)
+    elif tf == "OBLIG":
+        type_codes = (10, 4, 5, 8)
+    else:
+        type_codes = (7,)
+
+    for tc in type_codes:
+        dim_key = _COMPO_TYPE_MAP.get(tc)
+        if not dim_key:
+            continue
+        try:
+            r_tc = _http_with_retry(
+                lambda _tc=tc: sess.post(
+                    f"{QUANTALYS_BASE_URL}/Fonds/GetCompoTableAndGraph",
+                    data={"ID_Produit": pid, "typeCompo": _tc},
+                    headers=ajax_headers,
+                    timeout=min(timeout, 25),
+                )
+            )
+            js = r_tc.json() or {}
+            dp = ((js.get("graph") or {}).get("dataProvider") or [])
+            if not dp:
+                continue
+            last_pt = dp[-1]
+            if not isinstance(last_pt, dict):
+                continue
+            dt_str = str(last_pt.get("x") or "").strip()
+            vals: dict[str, float] = {}
+            for k, v in last_pt.items():
+                if k == "x":
+                    continue
+                fv = _parse_pct_value(v)
+                if fv is not None and fv > 0.0:
+                    vals[str(k).strip()] = fv
+            if vals:
+                out["exposures"][dim_key] = dict(sorted(vals.items(), key=lambda kv: -kv[1]))
+                if dt_str:
+                    out["exposures_dates"][dim_key] = dt_str
+        except Exception:
+            continue
+
+    # 3. Top 10 lignes en portefeuille
+    try:
+        r_lg = _http_with_retry(
+            lambda: sess.post(
+                f"{QUANTALYS_BASE_URL}/Fonds/GetCompoLignePortefeuille",
+                data={"ID_Produit": pid, "nbMax": 10},
+                headers=ajax_headers,
+                timeout=min(timeout, 25),
+            )
+        )
+        raw_lg = r_lg.json()
+        parsed_lg = json.loads(raw_lg) if isinstance(raw_lg, str) else (raw_lg or {})
+        items_lg = parsed_lg.get("data") or []
+        if isinstance(items_lg, list) and items_lg:
+            out["holdings_date"] = str(parsed_lg.get("date") or "").strip()
+            holdings = []
+            for row in items_lg:
+                if not isinstance(row, dict):
+                    continue
+                nom = str(row.get("sNom") or "").strip()
+                poids = _parse_pct_value(row.get("sPoids"))
+                if not nom or poids is None or poids <= 0.0:
+                    continue
+                holdings.append(
+                    {
+                        "nom": nom,
+                        "poids_pct": poids,
+                        "secteur": str(row.get("sNomSecteur") or "").strip(),
+                        "pays": str(row.get("sPays") or "").strip(),
+                    }
+                )
+            out["top_holdings"] = holdings[:10]
+    except Exception:
+        pass
+
+    return out
+
+
+def parse_quantalys_portfolio_compositions_html(html_text: str) -> dict:
+    """Parse `/Portefeuille/Compositions/{id}` (ou `/Synthese/{id}`) : devises globales, SRI et tableaux par fonds."""
+    res: dict = {
+        "sri_portfolio": None,
+        "devises_global": {},
+        "dimensions_global": {},
+        "per_fund_dimensions": {},
+    }
+    if not html_text:
+        return res
+
+    # SRI global du portefeuille si présent
+    m_sri = re.search(r"indic-srri-selected[^>]*>\s*(\d)\s*<", html_text, re.I)
+    if m_sri:
+        val = int(m_sri.group(1))
+        if 1 <= val <= 7:
+            res["sri_portfolio"] = val
+
+    # JSON direct devises globales (chart-pie-expo-devise)
+    m_dev = re.search(
+        r'chart-pie-expo-devise.{0,600}?chart-pie-json-data[^>]*value=["\']([^"\']+)["\']',
+        html_text,
+        re.S | re.I,
+    )
+    if m_dev:
+        try:
+            raw_json = html_lib.unescape(m_dev.group(1))
+            arr = json.loads(raw_json)
+            if isinstance(arr, list):
+                dev_map: dict[str, float] = {}
+                for item in arr:
+                    if not isinstance(item, dict):
+                        continue
+                    nom = str(item.get("sNom") or "").strip()
+                    p = item.get("nPoids")
+                    try:
+                        pf = round(float(p) * 100.0, 2)
+                    except (TypeError, ValueError):
+                        continue
+                    if nom and pf > 0:
+                        dev_map[nom] = pf
+                if dev_map:
+                    res["devises_global"] = dict(sorted(dev_map.items(), key=lambda kv: -kv[1]))
+        except Exception:
+            pass
+
+    # Blocs collapse_* : synthèse globale + tableau détaillé fonds par fonds
+    for cid, dim_key in _PORTFOLIO_COLLAPSE_MAP.items():
+        pos = html_text.find(f'id="{cid}"')
+        if pos == -1:
+            pos = html_text.find(f"id='{cid}'")
+        if pos == -1:
+            continue
+
+        # 1. Synthèse agrégée juste avant le div collapse
+        pre = html_text[max(0, pos - 3500):pos]
+        g_map: dict[str, float] = {}
+        for title_raw in re.findall(r'class=["\']legendeItemCircle["\'][^>]*title=["\']([^"\']+)["\']', pre, re.I):
+            t_clean = html_lib.unescape(title_raw).strip()
+            m_kv = re.match(r"^(.+?)\s*[-–]\s*([0-9]+(?:[.,][0-9]+)?)\s*%$", t_clean)
+            if not m_kv:
+                continue
+            lbl = m_kv.group(1).strip()
+            pv = _parse_pct_value(m_kv.group(2))
+            if lbl and pv is not None and pv > 0:
+                g_map[lbl] = pv
+        if g_map:
+            res["dimensions_global"][dim_key] = dict(sorted(g_map.items(), key=lambda kv: -kv[1]))
+
+        # 2. Tableau détaillé fonds par fonds (s'arrête au prochain collapse ou fin de table)
+        end_tbl = html_text.find("</table>", pos)
+        if end_tbl == -1:
+            continue
+        tbl_chunk = html_text[pos:end_tbl + 8]
+        m_tbl = re.search(r"<table[^>]*decompo-detail-item[^>]*>(.*?)</table>", tbl_chunk, re.S | re.I)
+        if not m_tbl:
+            continue
+        tbl_html = m_tbl.group(1)
+        m_thead = re.search(r"<thead[^>]*>(.*?)</thead>", tbl_html, re.S | re.I)
+        m_tbody = re.search(r"<tbody[^>]*>(.*?)</tbody>", tbl_html, re.S | re.I)
+        if not m_thead or not m_tbody:
+            continue
+        hdr_cells = [
+            re.sub(r"\s+", " ", html_lib.unescape(re.sub(r"<[^>]+>", " ", c))).strip()
+            for c in re.findall(r"<t[hd][^>]*>(.*?)</t[hd]>", m_thead.group(1), re.S | re.I)
+        ]
+        # Les 2 premières colonnes sont généralement poids / nom du fonds
+        label_cols_idx = [i for i, h in enumerate(hdr_cells) if h and i >= 2]
+        if not label_cols_idx:
+            label_cols_idx = [i for i, h in enumerate(hdr_cells) if h and h.lower() not in ("fonds", "support", "%", "poids")]
+        if not label_cols_idx:
+            continue
+
+        for tr in re.findall(r"<tr[^>]*>(.*?)</tr>", m_tbody.group(1), re.S | re.I):
+            tds = re.findall(r"<t[hd][^>]*>(.*?)</t[hd]>", tr, re.S | re.I)
+            if len(tds) < 3:
+                continue
+            cell_texts = [
+                re.sub(r"\s+", " ", html_lib.unescape(re.sub(r"<[^>]+>", " ", td))).strip()
+                for td in tds
+            ]
+            # Repérer le nom du fonds (colonne 1 en général, parfois 0 ou 2 si vide)
+            fund_name_cell = cell_texts[1] if len(cell_texts) > 1 and cell_texts[1] else cell_texts[0]
+            # Si le lien vers /Produit/{id} existe, extraire l'id_produit pour un appariement exact !
+            m_pid = re.search(r"/Produit/(\d+)|/Fonds/(\d+)", tr, re.I)
+            pid_key = (m_pid.group(1) or m_pid.group(2)) if m_pid else ""
+            f_key = f"pid:{pid_key}" if pid_key else f"name:{_norm_fund_name_key(fund_name_cell)}"
+            if not f_key or f_key == "name:":
+                continue
+
+            row_map: dict[str, float] = {}
+            for ci in label_cols_idx:
+                if ci >= len(cell_texts) or ci >= len(hdr_cells):
+                    continue
+                lbl = hdr_cells[ci].strip()
+                pv = _parse_pct_value(cell_texts[ci])
+                if lbl and pv is not None and pv > 0:
+                    row_map[lbl] = pv
+            if row_map:
+                target_f = res["per_fund_dimensions"].setdefault(f_key, {"_raw_name": fund_name_cell})
+                target_f[dim_key] = dict(sorted(row_map.items(), key=lambda kv: -kv[1]))
+
+    return res
+
+
+def sync_fund_exposures_from_quantalys(
+    username: str,
+    password: str,
+    funds: list[dict],
+    *,
+    progress_callback: Callable[[int, int, str], None] | None = None,
+    timeout: int = 45,
+) -> dict:
+    """Synchronise les expositions (géo, devises, secteurs, notations, durées, Top 10, SRI DIC, frais PRIIPs) depuis Optimiz-Portfolio."""
+    from analyse_liste_fonds_utils import load_funds_exposures_cache, save_funds_exposures_cache
+
+    def _notify(step: int, total: int, msg: str) -> None:
+        if progress_callback:
+            progress_callback(step, total, msg)
+
+    target_funds: list[dict] = []
+    seen_isins: set[str] = set()
+    for item in funds or []:
+        if not isinstance(item, dict):
+            continue
+        isin = str(item.get("Code ISIN") or item.get("code_isin") or item.get("isin") or "").strip().upper()
+        if not isin or isin in seen_isins:
+            continue
+        seen_isins.add(isin)
+        target_funds.append(
+            {
+                "code_isin": isin,
+                "support": str(item.get("Nom") or item.get("support") or item.get("nom") or isin).strip(),
+                "type": str(item.get("Type") or item.get("type") or "OPC").strip(),
+            }
+        )
+
+    if not target_funds:
+        return {
+            "funds_total": 0,
+            "funds_resolved": 0,
+            "funds_synced": 0,
+            "errors_count": 0,
+            "errors": [],
+            "details": [],
+        }
+
+    total_steps = len(target_funds) + 4
+    _notify(1, total_steps, "Authentification CAS sur Quantalys Optimiz-Portfolio…")
+    sess = authenticate_quantalys(username, password, timeout=min(timeout, 35))
+
+    _notify(2, total_steps, f"Résolution de {len(target_funds)} support(s) dans Quantalys…")
+    resolved = _resolve_quantalys_products(sess, target_funds, timeout=timeout)
+    resolved_funds = resolved.get("resolved_funds") or []
+    unresolved_funds = resolved.get("unresolved_funds") or []
+
+    cache_data = load_funds_exposures_cache()
+    fonds_cache: dict[str, dict] = dict(cache_data.get("fonds") or {})
+    now_iso = datetime.now().replace(microsecond=0).isoformat()
+    errors: list[dict] = []
+    details: list[dict] = []
+    synced_count = 0
+
+    for idx_f, rf in enumerate(resolved_funds, start=1):
+        isin_p = str(rf.get("code_isin_portefeuille") or "").strip().upper()
+        fund_name = str(rf.get("support_portefeuille") or rf.get("nom_quantalys") or isin_p).strip()
+        pid = int(rf["id_produit"])
+        _notify(idx_f + 2, total_steps, f"Fiche & composition {idx_f}/{len(resolved_funds)} — {fund_name}")
+        try:
+            prof = fetch_quantalys_fund_profile_and_exposures(sess, pid, timeout=timeout)
+            existing = dict(fonds_cache.get(isin_p) or {})
+            fonds_cache[isin_p] = {
+                "isin": isin_p,
+                "nom": fund_name,
+                "nom_quantalys": str(rf.get("nom_quantalys") or fund_name).strip(),
+                "id_produit": pid,
+                "type_fonds": prof.get("type_fonds") or existing.get("type_fonds", ""),
+                "sri_dic": prof.get("sri_dic") if prof.get("sri_dic") is not None else existing.get("sri_dic"),
+                "devise_cotation": prof.get("devise_cotation") or existing.get("devise_cotation", ""),
+                "frais_courants_priips_pct": (
+                    prof.get("frais_courants_priips_pct")
+                    if prof.get("frais_courants_priips_pct") is not None
+                    else existing.get("frais_courants_priips_pct")
+                ),
+                "exposures": {**(existing.get("exposures") or {}), **(prof.get("exposures") or {})},
+                "exposures_dates": {**(existing.get("exposures_dates") or {}), **(prof.get("exposures_dates") or {})},
+                "top_holdings": prof.get("top_holdings") or existing.get("top_holdings") or [],
+                "holdings_date": prof.get("holdings_date") or existing.get("holdings_date", ""),
+                "updated_at": now_iso,
+            }
+            synced_count += 1
+        except Exception as exc:
+            errors.append({"isin": isin_p, "fund_name": fund_name, "error": f"{type(exc).__name__}: {exc}"})
+
+    # Passe transparence portefeuille (récupère `devises` et géo/secteurs des fonds flexibles/diversifiés)
+    unique_products = resolved.get("unique_products") or []
+    if unique_products:
+        _notify(len(resolved_funds) + 3, total_steps, "Extraction transparence devises/géo/secteurs (portefeuille Quantalys)…")
+        try:
+            ajax_headers = {"X-Requested-With": "XMLHttpRequest", "Referer": QUANTALYS_STELLIUM_URL}
+            json_ajax_headers = {**ajax_headers, "Content-Type": "application/json; charset=UTF-8"}
+            alloc_name = "Expositions Fonds (Auto)"
+            r_list = sess.post(
+                f"{QUANTALYS_BASE_URL}/Stellium/Allocation/List",
+                data={"draw": 1, "start": 0, "length": 100, "Nom": ""},
+                headers=ajax_headers,
+                timeout=30,
+            )
+            r_list.raise_for_status()
+            alloc_items = (r_list.json() or {}).get("data") or []
+            existing_alloc = next(
+                (a for a in alloc_items if a.get("isMine") and str(a.get("sNom") or "").strip().lower() == alloc_name.lower()),
+                None,
+            )
+            desired_ids = {int(p["ID_Produit"]) for p in unique_products}
+            if existing_alloc:
+                id_port = int(existing_alloc["ID_Port"])
+                sess.post(
+                    f"{QUANTALYS_BASE_URL}/Stellium/Allocation/UpdateAllocationNameAndContrat",
+                    json={"ID_Port": id_port, "sNom": alloc_name, "ID_Bassin": "-1"},
+                    headers=json_ajax_headers,
+                    timeout=60,
+                )
+                r_compo = sess.get(
+                    f"{QUANTALYS_BASE_URL}/Portefeuille/ReloadTableauComposition",
+                    params={"id": id_port},
+                    headers=ajax_headers,
+                    timeout=60,
+                )
+                r_compo.raise_for_status()
+                old_rows = re.findall(
+                    r'class="text-vertical-middle js-ventilation-item"\s+data-produit-id="(\d+)"\s+'
+                    r'data-produit-type="([^"]+)"\s+data-produit-classe="([^"]+)"[^>]*?'
+                    r'data-produit-poche="(\d+)"',
+                    r_compo.text,
+                    re.S,
+                )
+                existing_ids = {int(pid) for pid, _, _, _ in old_rows}
+                rows_to_delete = [r for r in old_rows if int(r[0]) not in desired_ids]
+                for i in range(0, len(rows_to_delete), 25):
+                    batch_del = rows_to_delete[i : i + 25]
+                    r_del = sess.post(
+                        f"{QUANTALYS_BASE_URL}/Portefeuille/DeleteProduits",
+                        json={
+                            "id": id_port,
+                            "lstProduitsToDelete": [
+                                {"ID_Produit": int(pid), "cTypeFinancialItem": ptype, "cClasseFinancialItem": pcls}
+                                for pid, ptype, pcls, _ in batch_del
+                            ],
+                            "lstIdsPoche": [int(poche) for _, _, _, poche in batch_del],
+                        },
+                        headers=json_ajax_headers,
+                        timeout=120,
+                    )
+                    r_del.raise_for_status()
+                products_to_add = [p for p in unique_products if int(p["ID_Produit"]) not in existing_ids]
+            else:
+                create_payload = {
+                    "sNom": alloc_name,
+                    "sTypePtf": "model",
+                    "sIdEnveloppe": "-1",
+                    "sCurrency": "EUR",
+                    "sTypeCreation": "poids",
+                    "sEnveloppe": "",
+                    "bFraisRecurrent": "",
+                    "sFreqPrelevement": "",
+                    "dtOuverture": None,
+                    "sNumero": "",
+                    "nFrais": None,
+                    "sCptCible": [],
+                    "SRRI": "",
+                    "sNomCptTitre": "",
+                    "nFraisEntree": None,
+                    "nFraisArbitrage": None,
+                }
+                r_cr = sess.post(
+                    f"{QUANTALYS_BASE_URL}/Portefeuille/CreationManuelle",
+                    json=create_payload,
+                    headers=json_ajax_headers,
+                    timeout=60,
+                )
+                r_cr.raise_for_status()
+                id_port = int((r_cr.json() or {})["ID_Port"])
+                products_to_add = list(unique_products)
+
+            for i in range(0, len(products_to_add), 25):
+                batch_add = products_to_add[i : i + 25]
+                r_add = sess.post(
+                    f"{QUANTALYS_BASE_URL}/Portefeuille/AddProduits",
+                    json={
+                        "id": id_port,
+                        "lstProduits": [
+                            {
+                                "ID_Produit": p["ID_Produit"],
+                                "cTypeFinancialItem": p["cTypeFinancialItem"],
+                                "cClasseFinancialItem": p["cClasseFinancialItem"],
+                                "nModeCalcul": 0,
+                            }
+                            for p in batch_add
+                        ],
+                    },
+                    headers=json_ajax_headers,
+                    timeout=120,
+                )
+                r_add.raise_for_status()
+
+            r_comp2 = sess.get(
+                f"{QUANTALYS_BASE_URL}/Portefeuille/ReloadTableauComposition",
+                params={"id": id_port},
+                headers=ajax_headers,
+                timeout=60,
+            )
+            r_comp2.raise_for_status()
+            added_rows = re.findall(
+                r'class="text-vertical-middle js-ventilation-item"\s+data-produit-id="(\d+)"\s+'
+                r'data-produit-type="([^"]+)"\s+data-produit-classe="([^"]+)"',
+                r_comp2.text,
+                re.S,
+            )
+            if added_rows:
+                n_added = len(added_rows)
+                base_bp = 10000 // n_added
+                rem_bp = 10000 - (base_bp * n_added)
+                list_produits_weights = []
+                for idx_r, (pid_s, ptype, pcls) in enumerate(added_rows):
+                    bp = base_bp + (1 if idx_r < rem_bp else 0)
+                    list_produits_weights.append(
+                        {
+                            "cProduit": {
+                                "cProduitIdentifier": {
+                                    "ID_Produit": int(pid_s),
+                                    "cTypeFinancialItem": ptype,
+                                    "cClasseFinancialItem": pcls,
+                                },
+                                "sNom": "",
+                                "sCodeISIN": "",
+                                "sCurrency": "",
+                                "nNbEtoile": 0,
+                                "nSRRI": 0,
+                                "cGroupeCat": 0,
+                            },
+                            "nPoids": round(bp / 10000.0, 6),
+                            "nMontant": 0,
+                        }
+                    )
+                r_upd = sess.post(
+                    f"{QUANTALYS_BASE_URL}/Portefeuille/UpdateProduitMontantAndPoids",
+                    json={"idPort": id_port, "listProduits": list_produits_weights},
+                    headers=json_ajax_headers,
+                    timeout=120,
+                )
+                r_upd.raise_for_status()
+
+            sess.get(
+                f"{QUANTALYS_BASE_URL}/Stellium/Allocation/RemoveFromCache",
+                params={"portfolioId": id_port},
+                headers=ajax_headers,
+                timeout=60,
+            )
+            r_pc = _http_with_retry(
+                lambda: sess.get(
+                    f"{QUANTALYS_BASE_URL}/Portefeuille/Compositions/{id_port}?currency=EUR",
+                    headers={"Referer": QUANTALYS_STELLIUM_URL},
+                    timeout=90,
+                )
+            )
+            parsed_pc = parse_quantalys_portfolio_compositions_html(r_pc.text)
+            per_fund_dims = parsed_pc.get("per_fund_dimensions") or {}
+            # Index par nom normalisé et par pid
+            by_pid = {str(rf["id_produit"]): str(rf.get("code_isin_portefeuille") or "").upper() for rf in resolved_funds}
+            by_norm_name: dict[str, str] = {}
+            for rf in resolved_funds:
+                iu = str(rf.get("code_isin_portefeuille") or "").upper()
+                for cand in (rf.get("nom_quantalys"), rf.get("support_portefeuille")):
+                    nk = _norm_fund_name_key(str(cand or ""))
+                    if nk:
+                        by_norm_name[nk] = iu
+
+            for fk, dim_dict in per_fund_dims.items():
+                matched_isin = ""
+                if fk.startswith("pid:"):
+                    matched_isin = by_pid.get(fk[4:], "")
+                elif fk.startswith("name:"):
+                    nk = fk[5:]
+                    matched_isin = by_norm_name.get(nk, "")
+                    if not matched_isin:
+                        for known_nk, iu in by_norm_name.items():
+                            if nk and (nk in known_nk or known_nk in nk):
+                                matched_isin = iu
+                                break
+                if not matched_isin or matched_isin not in fonds_cache:
+                    continue
+                target_exp = fonds_cache[matched_isin].setdefault("exposures", {})
+                for dk, dv in dim_dict.items():
+                    if dk.startswith("_") or not isinstance(dv, dict) or not dv:
+                        continue
+                    # Ne pas écraser une dimension plus précise déjà extraite, sauf pour `devises`
+                    if dk == "devises" or dk not in target_exp or not target_exp.get(dk):
+                        target_exp[dk] = dv
+        except Exception as exc:
+            errors.append({"isin": "*", "fund_name": "Transparence portefeuille", "error": f"{type(exc).__name__}: {exc}"})
+
+    cache_data["updated_at"] = now_iso
+    cache_data["source"] = "Quantalys Optimiz-Portfolio"
+    cache_data["fonds"] = fonds_cache
+    save_funds_exposures_cache(cache_data)
+
+    for rf in resolved_funds:
+        isin_p = str(rf.get("code_isin_portefeuille") or "").upper()
+        fc_entry = fonds_cache.get(isin_p) or {}
+        dims_ok = sorted((fc_entry.get("exposures") or {}).keys())
+        details.append(
+            {
+                "ISIN": isin_p,
+                "Fonds": fc_entry.get("nom") or isin_p,
+                "SRI DIC": fc_entry.get("sri_dic") if fc_entry.get("sri_dic") is not None else "—",
+                "Devise": fc_entry.get("devise_cotation") or "—",
+                "Frais PRIIPs (%)": fc_entry.get("frais_courants_priips_pct") if fc_entry.get("frais_courants_priips_pct") is not None else "—",
+                "Dimensions": ", ".join(dims_ok) if dims_ok else "—",
+                "Top lignes": len(fc_entry.get("top_holdings") or []),
+            }
+        )
+    for uf in unresolved_funds:
+        details.append(
+            {
+                "ISIN": str(uf.get("code_isin") or "").upper(),
+                "Fonds": str(uf.get("support") or ""),
+                "SRI DIC": "—",
+                "Devise": "—",
+                "Frais PRIIPs (%)": "—",
+                "Dimensions": f"Non résolu ({uf.get('raison') or 'introuvable'})",
+                "Top lignes": 0,
+            }
+        )
+
+    _notify(total_steps, total_steps, "Synchronisation des expositions terminée.")
+    return {
+        "funds_total": len(target_funds),
+        "funds_resolved": len(resolved_funds),
+        "funds_synced": synced_count,
+        "errors_count": len(errors),
+        "errors": errors,
+        "details": details,
+        "updated_at": now_iso,
     }
 
 

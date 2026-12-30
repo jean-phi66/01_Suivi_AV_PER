@@ -10,11 +10,14 @@ import plotly.graph_objects as go
 import streamlit as st
 from streamlit import session_state as ss
 
+from analyse_liste_fonds_charts import build_fig_expositions_synthese, build_fig_sri_optimiz
 from analyse_liste_fonds_utils import (
     compute_backtest,
     compute_correlation_analysis,
     compute_efficient_frontier,
     compute_marginal_contributions,
+    compute_portfolio_exposures,
+    compute_portfolio_optimiz_sri,
     enrich_funds_metadata,
     load_model_list_returns,
     slice_returns_window,
@@ -857,15 +860,24 @@ backtest = compute_backtest(
     rebalance=rebalance,
     rf_annual=rf_annual,
 )
+optimiz_sri_res = compute_portfolio_optimiz_sri(
+    returns_df,
+    active_isins,
+    weights_by_isin,
+    raw_funds,
+    rebalance=rebalance,
+)
+exposures_res = compute_portfolio_exposures(active_isins, weights_by_isin)
 if backtest["used_equal_weight"]:
     st.info("La somme des poids actifs étant nulle, une **équipondération** automatique a été appliquée.")
 
 # ---------------------------------------------------------------------------
 # Onglets d'analyse
 # ---------------------------------------------------------------------------
-tab_bt, tab_corr, tab_ind, tab_ef = st.tabs(
+tab_bt, tab_exp, tab_corr, tab_ind, tab_ef = st.tabs(
     [
         "📈 Backtest & Performance",
+        "🌍 Expositions & SRI",
         "🔗 Corrélations & Classes d'actifs",
         "📊 Indicateurs & Contribution",
         "🎯 Frontière efficiente",
@@ -875,13 +887,19 @@ tab_bt, tab_corr, tab_ind, tab_ef = st.tabs(
 # ==================== ONGLET 1 : BACKTEST & PERFORMANCE ====================
 with tab_bt:
     pm = backtest["portfolio_metrics"]
-    k1, k2, k3, k4, k5, k6 = st.columns(6)
+    k1, k2, k3, k4, k5, k6, k7 = st.columns(7)
     k1.metric("Perf. cumulée", _fmt_pct(pm["total_return"] * 100.0, signed=True))
     k2.metric("Perf. annualisée", _fmt_pct(pm["cagr"] * 100.0, signed=True))
     k3.metric("Volatilité ann.", _fmt_pct(pm["volatility"] * 100.0))
     k4.metric("Ratio de Sharpe", _fmt_num(pm["sharpe"]))
     k5.metric("Max Drawdown", _fmt_pct(pm["max_drawdown"] * 100.0))
     k6.metric("Ratio de Calmar", _fmt_num(pm["calmar"]))
+    sri_v = optimiz_sri_res.get("sri_optimiz")
+    k7.metric(
+        "SRI Optimiz",
+        f"{sri_v} / 7" if sri_v is not None else "—",
+        help=f"Volatilité hebdo 5 ans : {_fmt_pct(optimiz_sri_res.get('vol_weekly_5y_pct'))}",
+    )
 
     show_indiv = st.checkbox("Afficher les fonds individuels sur la courbe Base 100", value=True, key="alf_bt_show_indiv")
 
@@ -1959,3 +1977,70 @@ with tab_ef:
                     save_model_lists(existing_lists)
                     ss["alf_flash_msg"] = f"Nouvelle liste « {clean_new_name} » enregistrée ({len(new_funds)} fonds)."
                     st.rerun()
+
+# ==================== ONGLET EXPOSITIONS & SRI OPTIMIZ ====================
+with tab_exp:
+    ce_info, ce_btn = st.columns([2.8, 1.4], vertical_alignment="center")
+    with ce_info:
+        exp_cov = exposures_res.get("funds_with_exposures", 0)
+        exp_tot = exposures_res.get("funds_total", 0)
+        frais_w = exposures_res.get("frais_courants_priips_ponderes_pct")
+        exp_upd = str(exposures_res.get("updated_at") or "").replace("T", " ")[:16] or "jamais"
+        st.caption(
+            f"Source : **Quantalys Optimiz-Portfolio** · **{exp_cov} / {exp_tot}** supports synchronisés (MAJ : `{exp_upd}`)"
+            + (f" · Frais courants PRIIPs pondérés : **{_fmt_pct(frais_w)}**" if frais_w is not None else "")
+        )
+    with ce_btn:
+        if st.button("🔄 Synchroniser depuis Optimiz", use_container_width=True, key="alf_sync_exposures_btn"):
+            from proxeema_client import sync_fund_exposures_from_quantalys
+
+            creds = load_proxeema_credentials()
+            if not creds or not creds.get("username") or not creds.get("password"):
+                st.error("Identifiants Proxeema/Quantalys introuvables (page Import données).")
+            else:
+                with st.spinner("Extraction des expositions et SRI DIC depuis Optimiz-Portfolio…"):
+                    try:
+                        sync_fund_exposures_from_quantalys(creds["username"], creds["password"], raw_funds)
+                        st.success("Expositions synchronisées.")
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f"Erreur synchro : {exc}")
+
+    mini_dossier = {"optimiz_sri": optimiz_sri_res, "exposures": exposures_res}
+    fig_sri = build_fig_sri_optimiz(mini_dossier)
+    if fig_sri is not None:
+        st.plotly_chart(fig_sri, use_container_width=True)
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("SRI Optimiz", f"{optimiz_sri_res.get('sri_optimiz')} / 7")
+        m2.metric("Volatilité hebdo (5 ans)", _fmt_pct(optimiz_sri_res.get("vol_weekly_5y_pct")))
+        m3.metric("Moy. pond. SRI fonds", _fmt_num(optimiz_sri_res.get("sri_weighted_avg")))
+        div_eff = optimiz_sri_res.get("diversification_effect")
+        m4.metric("Effet diversification", _fmt_num(div_eff))
+        if optimiz_sri_res.get("per_fund_sri"):
+            with st.expander("Détail SRI par support (DIC vs VL 5 ans hebdo)", expanded=False):
+                st.dataframe(pd.DataFrame(optimiz_sri_res["per_fund_sri"]), hide_index=True, use_container_width=True)
+    else:
+        st.info("Historique hebdomadaire insuffisant pour calculer le SRI Optimiz.")
+
+    fig_exp_synth = build_fig_expositions_synthese(mini_dossier)
+    if fig_exp_synth is not None:
+        st.plotly_chart(fig_exp_synth, use_container_width=True)
+    else:
+        st.info("Cliquez sur **Synchroniser depuis Optimiz** pour extraire les expositions (géographie, devises, secteurs, notations, durées, Top 10).")
+
+    dims_detail = exposures_res.get("dimensions") or {}
+    if dims_detail:
+        st.markdown("##### Détail par dimension")
+        dim_cols = st.columns(2)
+        for idx_d, (dk, dv) in enumerate(dims_detail.items()):
+            with dim_cols[idx_d % 2]:
+                st.markdown(f"**{dv.get('label', dk)}** *(couv. {_fmt_num(dv.get('covered_weight_pct'), 1)} %)*")
+                wc = dv.get("weights_covered_pct") or {}
+                st.dataframe(
+                    pd.DataFrame([{"Catégorie": k, "Poids couvert (%)": v} for k, v in wc.items()]),
+                    hide_index=True,
+                    use_container_width=True,
+                )
+    if exposures_res.get("top_holdings"):
+        st.markdown("##### Top 10 lignes sous-jacentes agrégées")
+        st.dataframe(pd.DataFrame(exposures_res["top_holdings"]), hide_index=True, use_container_width=True)

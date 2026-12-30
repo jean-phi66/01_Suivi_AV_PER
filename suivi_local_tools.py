@@ -76,6 +76,7 @@ MCP_ROUTING_INSTRUCTIONS = """MCP local RGPD « Suivi AV/PER » (aucune donnée 
 Routage direct :
 - Clients / contrats AV ou PER → `suivi_clients` (`enveloppe="PER"|"Assurance-vie"`, `search`)
 - Contrats détenant un fonds → `suivi_contrats_par_fonds` (`query`)
+- Dossier 360° (évolution + allocation + SRI + listes types éligibles, idéal pour proposition d'arbitrage) → `suivi_analyse_360`
 - Synthèse contrat → `suivi_summary`
 - Perf / TRA / TRI / opérations → `suivi_perfo`
 - Composition / SRI → `suivi_composition`
@@ -83,6 +84,8 @@ Routage direct :
 - Bilan PPTX / PDF → `suivi_export_bilan`
 - Chercher un fonds (catalogue / Quantalys) → `suivi_search_funds`
 - Paniers modèles types (PAS les contrats) → `suivi_listes_fonds`
+- Analyse quantitative VL / backtest / corrélations / Markowitz d'une liste type OU simulation d'une allocation proposée (`alloc=["ISIN=PCT", ...]`, `scenario_label`) + graphiques PNG → `suivi_analyse_liste_fonds`
+- Documents fonds archivés (Reporting / DIC / Prospectus / TermSheet) → `suivi_list_fund_documents`, `suivi_read_fund_document` (à croiser avec `suivi_analyse_liste_fonds` pour une analyse fine)
 - Synchro → `suivi_sync`, `suivi_sync_apicil`
 - Opérations (`*_context` puis dry-run) :
   - Versement complémentaire/ponctuel → `suivi_versement` (Annexe Fiche Conseil = `annexe_pdf="auto"`, PAS `suivi_versement_programme`)
@@ -96,6 +99,7 @@ SYSTEM_PROMPT_LOCAL = """Tu es l'assistant local RGPD de « Suivi AV/PER ». Auc
 Routage direct :
 - Clients / contrats AV ou PER → `suivi_clients` (`enveloppe="PER"|"Assurance-vie"`, `search`)
 - Contrats détenant un fonds → `suivi_contrats_par_fonds` (`query`)
+- Dossier 360° (évolution + allocation + SRI + listes types éligibles, idéal pour proposition d'arbitrage) → `suivi_analyse_360`
 - Synthèse contrat → `suivi_summary`
 - Perf / TRA / TRI / opérations → `suivi_perfo`
 - Composition / SRI → `suivi_composition`
@@ -103,6 +107,8 @@ Routage direct :
 - Bilan PPTX / PDF → `suivi_export_bilan`
 - Chercher un fonds (catalogue / Quantalys) → `suivi_search_funds`
 - Paniers modèles types (PAS les contrats clients) → `suivi_listes_fonds`
+- Analyse quantitative VL / backtest / corrélations / contributions marginales / Markowitz / éligibilité OU simulation/proposition d'une nouvelle allocation (`alloc=["ISIN=PCT", ...]`, `scenario_label`) + graphiques PNG visuels (`generate_charts=true`) → `suivi_analyse_liste_fonds` (à combiner avec `suivi_list_fund_documents`, `suivi_read_fund_document`, `suivi_listes_fonds`, `suivi_search_funds`)
+- Documents fonds archivés (Reporting / DIC / Prospectus / TermSheet) → `suivi_list_fund_documents` puis `suivi_read_fund_document` (avec `doc_id` exact ou `isin` + `doc_type` + `version_index`)
 - Synchro → `suivi_sync`, `suivi_sync_apicil`
 - Opérations (`*_context` puis dry-run sans `save=true`) :
   - Versement complémentaire/ponctuel → `suivi_versement` (`annexe_pdf="auto"`, PAS `suivi_versement_programme`)
@@ -244,6 +250,85 @@ TOOL_SPECS: list[dict[str, Any]] = [
                 "limit": _prop_int(),
             },
             "required": ["query"],
+        },
+        "may_write": False,
+    },
+    {
+        "name": "suivi_analyse_360",
+        "subcommand": "__local_analyse_360__",
+        "description": "Dossier 360° anonymisable (KPI, évolution, allocation, SRI, listes types éligibles) pour diagnostic et proposition d'arbitrage.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                **_contract_props(),
+                "include_model_lists": _prop_bool(),
+            },
+            "required": [],
+        },
+        "may_write": False,
+    },
+    {
+        "name": "suivi_list_fund_documents",
+        "subcommand": "__local_list_fund_documents__",
+        "description": "LISTER les documents fonds archivés (Reporting, DIC, Prospectus, TermSheet, SFDR) avec leur historique de versions et `doc_id`.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "liste_type": _prop_str("Nom ou id d'une liste type"),
+                "isin": _prop_str("Code ISIN ou fragment du nom de fonds"),
+                "doc_type": _prop_str("Type de document", enum=["all", "reporting", "dic", "prospectus", "termsheet", "sfdr"]),
+                "latest_only": _prop_bool("True pour ne retourner que la dernière version par (fonds, type)"),
+            },
+            "required": [],
+        },
+        "may_write": False,
+    },
+    {
+        "name": "suivi_read_fund_document",
+        "subcommand": "__local_read_fund_document__",
+        "description": "LIRE le texte extrait d'un document fonds archivé (Reporting, DIC, Prospectus, TermSheet, SFDR) par `doc_id` ou (`isin` + `doc_type` + `version_index`).",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "doc_id": _prop_str("Identifiant exact retourné par suivi_list_fund_documents"),
+                "isin": _prop_str("Code ISIN si doc_id omis"),
+                "doc_type": _prop_str("Type de document si doc_id omis", enum=["reporting", "dic", "prospectus", "termsheet", "sfdr"]),
+                "version_index": _prop_int("0 = dernière version, 1 = précédente, etc."),
+                "page_start": _prop_int("Première page à lire (1-indexé, défaut 1)"),
+                "page_end": _prop_int("Dernière page incluse (optionnel)"),
+                "max_chars": _prop_int("Limite de caractères (défaut 14000, max 24000)"),
+            },
+            "required": [],
+        },
+        "may_write": False,
+    },
+    {
+        "name": "suivi_analyse_liste_fonds",
+        "subcommand": "__local_analyse_liste_fonds__",
+        "description": "Analyse quantitative complète d'une ou plusieurs listes types, d'une sélection d'ISIN ou d'une allocation personnalisée proposée via `alloc` (évolutions VL 1M/3M/6M/YTD/1A/3A/5A + Base 100, backtest, CAGR, volatilité, Sharpe, Sortino, Max DD, Calmar, corrélations, contributions marginales, Markowitz, éligibilité et graphiques PNG). Utilisable une 2e fois avec `alloc` + `scenario_label` pour backtester et comparer Avant vs Après.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "liste_type": _prop_str("ID ou nom d'une liste type"),
+                "liste_types": _prop_str_list("Liste d'IDs ou noms de listes types à consolider"),
+                "isins": _prop_str_list("Codes ISIN explicites à analyser"),
+                "alloc": _prop_str_list("Pondérations personnalisées ISIN=PCT pour simuler/backtester une allocation proposée (ex: ['LU0068578508=45', 'LU1261432659=55'])"),
+                "scenario_label": _prop_str("Libellé optionnel du scénario pour distinguer les graphiques (ex: 'Allocation proposée')"),
+                "horizon": _prop_str("Horizon temporel commun", enum=["1 an", "3 ans", "5 ans", "Max"]),
+                "frequency": _prop_str("Fréquence des rendements", enum=["daily_bdays", "weekly"]),
+                "rebalance": _prop_str("Mode de rééquilibrage", enum=["monthly", "annual", "buy_and_hold", "daily"]),
+                "rf_annual_pct": _prop_num("Taux sans risque annuel en % (défaut 0.0)"),
+                "max_weight_pct": _prop_num("Plafond de poids Markowitz par support en % (défaut 100.0)"),
+                "include_vl_series": _prop_bool("Inclure la trajectoire mensuelle Base 100 (défaut true)"),
+                "include_correlations": _prop_bool("Inclure corrélations intra/inter-classes (défaut true)"),
+                "include_marginal": _prop_bool("Inclure contributions marginales perf/risque (défaut true)"),
+                "include_frontier": _prop_bool("Inclure frontière efficiente Markowitz (défaut true)"),
+                "include_eligibility": _prop_bool("Inclure l'éligibilité contrats (défaut true)"),
+                "include_sri": _prop_bool("Calculer le SRI Optimiz 1–7 sur volatilité hebdo 5 ans (défaut true)"),
+                "include_exposures": _prop_bool("Inclure les expositions pondérées Optimiz-Portfolio : géo, devises, secteurs, notations, durées, Top 10, frais PRIIPs (défaut true)"),
+                "generate_charts": _prop_bool("Générer les graphiques PNG visuels (SRI Optimiz, expositions, VL Base 100, drawdown, perf glissantes, corrélations, contributions marginales, Markowitz) — défaut true"),
+            },
+            "required": [],
         },
         "may_write": False,
     },
@@ -1302,6 +1387,472 @@ def compact_for_llm(payload: dict[str, Any], max_chars: int = 9500) -> str:
     return text
 
 
+def _execute_analyse_360(
+    args: dict[str, Any],
+    *,
+    demo_mode: bool,
+    anonymize: bool,
+) -> dict[str, Any]:
+    """Assemble localement un dossier 360° (évolution, allocation, SRI, listes types éligibles)."""
+    t0 = time.monotonic()
+    client = str(args.get("client") or "").strip() or None
+    contrat = str(args.get("contrat") or "").strip() or None
+    include_lists = bool(args.get("include_model_lists", True))
+    cli_preview = "local:analyse_360"
+    if client:
+        cli_preview += f" client={json.dumps(client, ensure_ascii=False)}"
+    if contrat:
+        cli_preview += f" contrat={json.dumps(contrat, ensure_ascii=False)}"
+    if demo_mode:
+        cli_preview += " --demo"
+    if anonymize:
+        cli_preview += " --anonymize"
+
+    try:
+        from contract_ai_advisor import build_contract_360_dossier
+
+        res = build_contract_360_dossier(
+            client=client,
+            contrat=contrat,
+            demo_mode=demo_mode,
+            anonymize=anonymize,
+            include_model_lists=include_lists,
+        )
+        payload: dict[str, Any] = {
+            "status": "ok",
+            "command": "analyse_360",
+            "demo_mode": bool(demo_mode),
+            "anonymized": bool(res.get("anonymized")),
+            "data": res.get("dossier") or {},
+            "charts": {},
+        }
+        return {
+            "status": "ok",
+            "requires_confirmation": False,
+            "otp_required": False,
+            "tool_name": "suivi_analyse_360",
+            "cli_preview": cli_preview,
+            "message": "",
+            "charts": {},
+            "artifacts": [],
+            "raw_result": payload,
+            "llm_summary": compact_for_llm(payload, max_chars=9500),
+            "duration_s": round(time.monotonic() - t0, 2),
+        }
+    except Exception as exc:
+        err = {
+            "status": "error",
+            "command": "analyse_360",
+            "error_type": type(exc).__name__,
+            "message": str(exc),
+        }
+        return {
+            "status": "error",
+            "requires_confirmation": False,
+            "otp_required": False,
+            "tool_name": "suivi_analyse_360",
+            "cli_preview": cli_preview,
+            "message": str(exc),
+            "charts": {},
+            "artifacts": [],
+            "raw_result": err,
+            "llm_summary": json.dumps(err, ensure_ascii=False, separators=(",", ":")),
+            "duration_s": round(time.monotonic() - t0, 2),
+        }
+
+
+def _execute_list_fund_documents(args: dict[str, Any]) -> dict[str, Any]:
+    t0 = time.monotonic()
+    liste_type = str(args.get("liste_type") or "").strip() or None
+    isin = str(args.get("isin") or "").strip() or None
+    doc_type = str(args.get("doc_type") or "").strip() or None
+    latest_only = bool(args.get("latest_only", False))
+    cli_preview = f"local:list_fund_documents liste={liste_type or 'all'} isin={isin or 'all'} type={doc_type or 'all'}"
+
+    try:
+        from fonds_documents_utils import DOC_TYPES, load_documents_index, query_archived_documents
+
+        idx_meta = load_documents_index()
+        docs = query_archived_documents(
+            liste_type=liste_type,
+            isin=isin,
+            doc_type=doc_type,
+            latest_only=latest_only,
+        )
+        rows = [
+            {
+                "doc_id": d.get("doc_id"),
+                "isin": d.get("isin"),
+                "fund_name": d.get("fund_name"),
+                "doc_type": d.get("doc_type"),
+                "doc_type_label": DOC_TYPES.get(str(d.get("doc_type") or ""), str(d.get("doc_type") or "")),
+                "doc_date": d.get("doc_date"),
+                "downloaded_at": d.get("downloaded_at"),
+                "source": d.get("source"),
+                "pages": d.get("pages"),
+                "text_chars": d.get("text_chars"),
+                "listes": d.get("listes") or [],
+            }
+            for d in docs
+            if d.get("exists_on_disk", True)
+        ]
+        payload = {
+            "status": "ok",
+            "command": "list_fund_documents",
+            "last_sync_at": idx_meta.get("last_sync_at"),
+            "count": len(rows),
+            "documents": rows,
+        }
+        return {
+            "status": "ok",
+            "requires_confirmation": False,
+            "otp_required": False,
+            "tool_name": "suivi_list_fund_documents",
+            "cli_preview": cli_preview,
+            "message": "",
+            "charts": {},
+            "artifacts": [],
+            "raw_result": payload,
+            "llm_summary": compact_for_llm(payload, max_chars=9500),
+            "duration_s": round(time.monotonic() - t0, 2),
+        }
+    except Exception as exc:
+        err = {
+            "status": "error",
+            "command": "list_fund_documents",
+            "error_type": type(exc).__name__,
+            "message": str(exc),
+        }
+        return {
+            "status": "error",
+            "requires_confirmation": False,
+            "otp_required": False,
+            "tool_name": "suivi_list_fund_documents",
+            "cli_preview": cli_preview,
+            "message": str(exc),
+            "charts": {},
+            "artifacts": [],
+            "raw_result": err,
+            "llm_summary": json.dumps(err, ensure_ascii=False, separators=(",", ":")),
+            "duration_s": round(time.monotonic() - t0, 2),
+        }
+
+
+def _execute_read_fund_document(args: dict[str, Any]) -> dict[str, Any]:
+    t0 = time.monotonic()
+    doc_id = str(args.get("doc_id") or "").strip() or None
+    isin = str(args.get("isin") or "").strip() or None
+    doc_type = str(args.get("doc_type") or "reporting").strip().lower() or "reporting"
+    version_index = int(args.get("version_index") or 0)
+    page_start = int(args.get("page_start") or 1)
+    page_end_raw = args.get("page_end")
+    page_end = int(page_end_raw) if page_end_raw is not None and str(page_end_raw).strip() != "" else None
+    max_chars = min(max(1000, int(args.get("max_chars") or 14000)), 24000)
+    cli_preview = f"local:read_fund_document doc_id={doc_id or '-'} isin={isin or '-'} type={doc_type} v={version_index} p={page_start}-{page_end or 'end'}"
+
+    try:
+        from fonds_documents_utils import read_archived_document_text
+
+        doc_data = read_archived_document_text(
+            doc_id=doc_id,
+            isin=isin,
+            doc_type=doc_type,
+            version_index=version_index,
+            page_start=page_start,
+            page_end=page_end,
+            max_chars=max_chars,
+        )
+        payload = {
+            "status": "ok",
+            "command": "read_fund_document",
+            "data": doc_data,
+        }
+        return {
+            "status": "ok",
+            "requires_confirmation": False,
+            "otp_required": False,
+            "tool_name": "suivi_read_fund_document",
+            "cli_preview": cli_preview,
+            "message": "",
+            "charts": {},
+            "artifacts": [],
+            "raw_result": payload,
+            "llm_summary": json.dumps(payload, ensure_ascii=False)[: min(max_chars + 1500, 26000)],
+            "duration_s": round(time.monotonic() - t0, 2),
+        }
+    except Exception as exc:
+        err = {
+            "status": "error",
+            "command": "read_fund_document",
+            "error_type": type(exc).__name__,
+            "message": str(exc),
+        }
+        return {
+            "status": "error",
+            "requires_confirmation": False,
+            "otp_required": False,
+            "tool_name": "suivi_read_fund_document",
+            "cli_preview": cli_preview,
+            "message": str(exc),
+            "charts": {},
+            "artifacts": [],
+            "raw_result": err,
+            "llm_summary": json.dumps(err, ensure_ascii=False, separators=(",", ":")),
+            "duration_s": round(time.monotonic() - t0, 2),
+        }
+
+
+def _format_quant_dossier_for_llm(payload: dict[str, Any], max_chars: int = 20000) -> str:
+    """Compacte progressivement un dossier quantitatif en garantissant un JSON toujours valide."""
+    import copy as _copy
+
+    def _dumps(obj: Any) -> str:
+        return json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+
+    text = _dumps(payload)
+    if len(text) <= max_chars:
+        return text
+
+    p = _copy.deepcopy(payload)
+    d = p.get("data")
+    if not isinstance(d, dict):
+        return compact_for_llm(payload, max_chars=max_chars)
+
+    # Étape 1 : alléger les redondances sans perdre de métrique clé (conserver optimiz_sri & expositions clés)
+    exp = d.get("exposures")
+    if isinstance(exp, dict):
+        exp.pop("per_fund_summary", None)
+        if isinstance(exp.get("top_holdings"), list):
+            exp["top_holdings"] = exp["top_holdings"][:8]
+        dims = exp.get("dimensions")
+        if isinstance(dims, dict):
+            compact_dims = {}
+            for dk, dv in dims.items():
+                if not isinstance(dv, dict):
+                    continue
+                wc = dv.get("weights_covered_pct") or {}
+                top_wc = dict(list(wc.items())[:8])
+                compact_dims[dk] = {"cov_pct": dv.get("covered_weight_pct"), "top": top_wc}
+            exp["dimensions"] = compact_dims
+    docs_inv = d.get("docs_inventory")
+    if isinstance(docs_inv, dict):
+        d["docs_inventory"] = {
+            isin: {
+                dt: f"{info.get('doc_date')} ({info.get('versions')}v)"
+                for dt, info in (v.get("latest_by_type") or {}).items()
+            }
+            for isin, v in docs_inv.items()
+            if isinstance(v, dict) and v.get("latest_by_type")
+        }
+    for f in d.get("per_fund_vl") or []:
+        if isinstance(f, dict):
+            f.pop("listes", None)
+            vl_s = f.get("vl_monthly_base100")
+            if isinstance(vl_s, dict) and len(vl_s) > 12:
+                f["vl_monthly_base100"] = dict(list(vl_s.items())[-12:])
+    text = _dumps(p)
+    if len(text) <= max_chars:
+        return text
+
+    # Étape 2 : raccourcir les séries mensuelles individuelles et la matrice d'éligibilité verbeuse
+    for f in d.get("per_fund_vl") or []:
+        if isinstance(f, dict):
+            vl_s = f.get("vl_monthly_base100")
+            if isinstance(vl_s, dict) and len(vl_s) > 6:
+                f["vl_monthly_base100"] = dict(list(vl_s.items())[-6:])
+    bt = d.get("backtest")
+    if isinstance(bt, dict):
+        p_vl = bt.get("portfolio_monthly_base100")
+        if isinstance(p_vl, dict) and len(p_vl) > 12:
+            bt["portfolio_monthly_base100"] = dict(list(p_vl.items())[-12:])
+        if isinstance(bt.get("aligned_funds_metrics"), list) and len(bt["aligned_funds_metrics"]) > 10:
+            bt["aligned_funds_metrics"] = bt["aligned_funds_metrics"][:10]
+    corr = d.get("correlations")
+    if isinstance(corr, dict):
+        if isinstance(corr.get("top_correlated_pairs"), list):
+            corr["top_correlated_pairs"] = corr["top_correlated_pairs"][:6]
+        if isinstance(corr.get("lowest_correlated_pairs"), list):
+            corr["lowest_correlated_pairs"] = corr["lowest_correlated_pairs"][:4]
+    elig = d.get("eligibility_by_isin")
+    if isinstance(elig, dict):
+        d["eligibility_by_isin"] = {
+            isin: {
+                "nb_ouverts": len(v.get("ouverts") or []),
+                "fermes": v.get("fermes") or [],
+                "indisponibles": v.get("indisponibles") or [],
+            }
+            for isin, v in elig.items()
+            if isinstance(v, dict)
+        }
+    text = _dumps(p)
+    if len(text) <= max_chars:
+        return text
+
+    # Étape 3 : supprimer les séries mensuelles individuelles (les perf 1M/3M/6M/YTD/1A/3A/5A restent intactes)
+    for f in d.get("per_fund_vl") or []:
+        if isinstance(f, dict):
+            f.pop("vl_monthly_base100", None)
+    if isinstance(bt, dict):
+        cal = bt.get("calendar_returns")
+        if isinstance(cal, dict) and "Portefeuille" in cal:
+            bt["calendar_returns"] = {"Portefeuille": cal["Portefeuille"]}
+    fr = d.get("efficient_frontier")
+    if isinstance(fr, dict):
+        for k in ("same_vol_efficient_portfolio", "max_return_portfolio"):
+            if isinstance(fr.get(k), dict):
+                fr[k].pop("weights", None)
+    d["_compacted"] = True
+    text = _dumps(p)
+    if len(text) <= max_chars:
+        return text
+
+    # Étape 4 : dernier filet toujours 100 % JSON valide
+    if isinstance(bt, dict):
+        bt.pop("aligned_funds_metrics", None)
+        bt.pop("portfolio_monthly_base100", None)
+    if isinstance(corr, dict):
+        corr.pop("intergroup_corr", None)
+        corr.pop("intragroup_summary", None)
+    return _dumps(p)
+
+
+def _execute_analyse_liste_fonds(
+    args: dict[str, Any],
+    *,
+    conversation_id: str = "default",
+) -> dict[str, Any]:
+    t0 = time.monotonic()
+    raw_listes: list[str] = []
+    if args.get("liste_type"):
+        raw_listes.append(str(args["liste_type"]).strip())
+    if args.get("liste_types"):
+        lt = args["liste_types"]
+        if isinstance(lt, list):
+            raw_listes.extend(str(x).strip() for x in lt if str(x).strip())
+        else:
+            raw_listes.append(str(lt).strip())
+    raw_listes = [x for x in raw_listes if x]
+
+    raw_isins = args.get("isins")
+    isins_arg: list[str] | str | None = None
+    if isinstance(raw_isins, list):
+        isins_arg = [str(x).strip() for x in raw_isins if str(x).strip()]
+    elif isinstance(raw_isins, str) and raw_isins.strip():
+        isins_arg = raw_isins.strip()
+
+    raw_alloc = args.get("alloc")
+    alloc_arg: list[str] | str | None = None
+    if isinstance(raw_alloc, list):
+        alloc_arg = [str(x).strip() for x in raw_alloc if str(x).strip()]
+    elif isinstance(raw_alloc, str) and raw_alloc.strip():
+        alloc_arg = raw_alloc.strip()
+    scenario_label = str(args.get("scenario_label") or "").strip()
+
+    horizon = str(args.get("horizon") or "3 ans").strip()
+    frequency = str(args.get("frequency") or "daily_bdays").strip()
+    rebalance = str(args.get("rebalance") or "monthly").strip()
+    rf_annual = float(args.get("rf_annual_pct") or 0.0) / 100.0
+    max_weight_raw = args.get("max_weight_pct")
+    max_weight = min(max(float(max_weight_raw if max_weight_raw is not None else 100.0) / 100.0, 0.10), 1.0)
+
+    include_vl_series = True if args.get("include_vl_series") is None else bool(args.get("include_vl_series"))
+    include_correlations = True if args.get("include_correlations") is None else bool(args.get("include_correlations"))
+    include_marginal = True if args.get("include_marginal") is None else bool(args.get("include_marginal"))
+    include_frontier = True if args.get("include_frontier") is None else bool(args.get("include_frontier"))
+    include_eligibility = True if args.get("include_eligibility") is None else bool(args.get("include_eligibility"))
+    include_sri = True if args.get("include_sri") is None else bool(args.get("include_sri"))
+    include_exposures = True if args.get("include_exposures") is None else bool(args.get("include_exposures"))
+    generate_charts = True if args.get("generate_charts") is None else bool(args.get("generate_charts"))
+
+    cli_preview = (
+        f"local:analyse_liste_fonds listes={','.join(raw_listes) or '-'} "
+        f"isins={len(isins_arg) if isinstance(isins_arg, list) else (1 if isins_arg else 0)} "
+        f"alloc={len(alloc_arg) if isinstance(alloc_arg, list) else (1 if alloc_arg else 0)} "
+        f"horizon={horizon} rebal={rebalance}"
+    )
+    if scenario_label:
+        cli_preview += f" label={json.dumps(scenario_label, ensure_ascii=False)}"
+    if generate_charts:
+        cli_preview += " --charts"
+
+    try:
+        from analyse_liste_fonds_utils import build_quant_analysis_dossier_for_llm
+
+        res = build_quant_analysis_dossier_for_llm(
+            liste_types=raw_listes or None,
+            isins=isins_arg,
+            alloc=alloc_arg,
+            scenario_label=scenario_label,
+            horizon=horizon,
+            frequency=frequency,
+            rebalance=rebalance,
+            rf_annual=rf_annual,
+            max_weight=max_weight,
+            include_vl_series=include_vl_series,
+            include_correlations=include_correlations,
+            include_marginal=include_marginal,
+            include_frontier=include_frontier,
+            include_eligibility=include_eligibility,
+            include_docs_inventory=True,
+            include_sri=include_sri,
+            include_exposures=include_exposures,
+            return_raw_objects=generate_charts,
+        )
+        charts: dict[str, str] = {}
+        if generate_charts:
+            from analyse_liste_fonds_charts import export_analysis_charts_png
+
+            dossier, raw_bundle = res
+            safe_conv = re.sub(r"[^a-zA-Z0-9_-]", "_", str(conversation_id or "default"))[:48]
+            charts_dir = ensure_local_state_dir(
+                ASSISTANT_CHARTS_ROOT / safe_conv / f"analyse_liste_{uuid.uuid4().hex[:8]}"
+            )
+            charts = export_analysis_charts_png(dossier, raw_bundle, charts_dir)
+            if charts:
+                dossier["charts_generated"] = list(charts.keys())
+        else:
+            dossier = res
+
+        payload = {
+            "status": "ok",
+            "command": "analyse_liste_fonds",
+            "data": dossier,
+        }
+        return {
+            "status": "ok",
+            "requires_confirmation": False,
+            "otp_required": False,
+            "tool_name": "suivi_analyse_liste_fonds",
+            "cli_preview": cli_preview,
+            "message": "",
+            "charts": charts,
+            "artifacts": [],
+            "raw_result": payload,
+            "llm_summary": _format_quant_dossier_for_llm(payload, max_chars=20000),
+            "duration_s": round(time.monotonic() - t0, 2),
+        }
+    except Exception as exc:
+        err = {
+            "status": "error",
+            "command": "analyse_liste_fonds",
+            "error_type": type(exc).__name__,
+            "message": str(exc),
+        }
+        return {
+            "status": "error",
+            "requires_confirmation": False,
+            "otp_required": False,
+            "tool_name": "suivi_analyse_liste_fonds",
+            "cli_preview": cli_preview,
+            "message": str(exc),
+            "charts": {},
+            "artifacts": [],
+            "raw_result": err,
+            "llm_summary": json.dumps(err, ensure_ascii=False, separators=(",", ":")),
+            "duration_s": round(time.monotonic() - t0, 2),
+        }
+
+
 def execute_tool(
     tool_name: str,
     arguments: dict[str, Any] | None = None,
@@ -1341,6 +1892,14 @@ def execute_tool(
 
     if subcommand == "__local_contrats_par_fonds__":
         return _execute_contrats_par_fonds(args, demo_mode=demo_mode, anonymize=anonymize)
+    if subcommand == "__local_analyse_360__":
+        return _execute_analyse_360(args, demo_mode=demo_mode, anonymize=anonymize)
+    if subcommand == "__local_list_fund_documents__":
+        return _execute_list_fund_documents(args)
+    if subcommand == "__local_read_fund_document__":
+        return _execute_read_fund_document(args)
+    if subcommand == "__local_analyse_liste_fonds__":
+        return _execute_analyse_liste_fonds(args, conversation_id=conversation_id)
 
     # Graphiques générés uniquement sur demande explicite (évite latence Plotly/Kaleido sur M1 16 Go)
     generate_charts = bool(args.get("generate_charts", False))

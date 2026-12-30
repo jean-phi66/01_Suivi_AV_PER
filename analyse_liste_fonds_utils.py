@@ -21,7 +21,15 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from config import REAL_DATA_FONDS_MODELES_DIR, REAL_DATA_FONDS_PATH, TYPAGE_FONDS_FILE
+import config as _config
+from config import (
+    REAL_DATA_FONDS_MODELES_DIR,
+    REAL_DATA_FONDS_PATH,
+    TYPAGE_FONDS_FILE,
+)
+FONDS_EXPOSITIONS_FILE = Path(
+    getattr(_config, "FONDS_EXPOSITIONS_FILE", Path(REAL_DATA_FONDS_PATH) / "expositions_fonds.json")
+)
 from typage_fonds_utils import SIMPLIFIED_CATEGORIES, load_typage_config, map_simplified_type
 
 SYNTHETIC_ISINS = {"", "PORTEFEUILLE", "AA"}
@@ -1281,3 +1289,1247 @@ def compute_efficient_frontier(
         "obs_per_year": float(obs_per_year),
         "mu_annual": {c: float(m) for c, m in zip(cols, mu)},
     }
+
+
+def _round_or_none(val: Any, digits: int = 2) -> float | None:
+    """Convertit un scalaire numérique (NumPy/Python) en float arrondi JSON-sûr, ou None."""
+    if val is None:
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    if np.isnan(f) or np.isinf(f):
+        return None
+    return round(f, digits)
+
+
+def _sample_monthly_base100(
+    returns_series: pd.Series,
+    max_months: int = 18,
+) -> dict[str, float]:
+    """Construit une trajectoire Base 100 mensuelle (fins de mois) JSON-sérialisable."""
+    clean = returns_series.dropna().astype("float64").sort_index()
+    if clean.empty:
+        return {}
+    cum = (1.0 + clean).cumprod() * 100.0
+    monthly = cum.resample("ME").last().dropna()
+    if len(monthly) < 2:
+        monthly = cum
+    if max_months > 0 and len(monthly) > max_months:
+        monthly = monthly.iloc[-max_months:]
+    base = float(monthly.iloc[0])
+    if base <= 1e-12 or np.isnan(base) or np.isinf(base):
+        return {}
+    rebased = (monthly / base) * 100.0
+    out: dict[str, float] = {}
+    for ts, val in rebased.items():
+        r = _round_or_none(val, 2)
+        if r is not None:
+            out[ts.strftime("%Y-%m")] = r
+    return out
+
+
+def _compute_trailing_vl_snapshot(
+    r_series: pd.Series,
+    *,
+    include_vl_series: bool = True,
+    max_months: int = 18,
+) -> dict[str, Any]:
+    """Calcule l'évolution VL glissante (1M/3M/6M/YTD/1A/3A/5A/Origine) et le risque d'un support."""
+    clean = r_series.dropna().astype("float64").sort_index()
+    if clean.empty:
+        return {
+            "first_date": None,
+            "last_date": None,
+            "n_obs": 0,
+            "years_span": 0.0,
+            "perf_1m_pct": None,
+            "perf_3m_pct": None,
+            "perf_6m_pct": None,
+            "perf_ytd_pct": None,
+            "perf_1y_pct": None,
+            "perf_3y_pct": None,
+            "perf_5y_pct": None,
+            "perf_since_first_pct": None,
+            "cagr_pct": None,
+            "volatility_pct": None,
+            "max_drawdown_pct": None,
+            "current_drawdown_pct": None,
+            "peak_date": None,
+            "vl_base100_last": None,
+            **({"vl_monthly_base100": {}} if include_vl_series else {}),
+        }
+
+    first_dt = clean.index[0]
+    last_dt = clean.index[-1]
+    n_obs = int(len(clean))
+    years_span = max((last_dt - first_dt).days, 0) / 365.25
+
+    def _window_return(target_start: pd.Timestamp) -> float | None:
+        if first_dt > target_start + pd.Timedelta(days=15):
+            return None
+        sub = clean.loc[clean.index > target_start]
+        if sub.empty:
+            return None
+        return _round_or_none((float(np.prod(1.0 + sub.to_numpy(dtype="float64"))) - 1.0) * 100.0, 2)
+
+    perf_1m = _window_return(last_dt - pd.Timedelta(days=30))
+    perf_3m = _window_return(last_dt - pd.Timedelta(days=91))
+    perf_6m = _window_return(last_dt - pd.Timedelta(days=182))
+    ytd_start = pd.Timestamp(year=last_dt.year - 1, month=12, day=31)
+    perf_ytd = _window_return(ytd_start)
+    perf_1y = _window_return(last_dt - pd.DateOffset(years=1))
+    perf_3y = _window_return(last_dt - pd.DateOffset(years=3))
+    perf_5y = _window_return(last_dt - pd.DateOffset(years=5))
+
+    cum = (1.0 + clean).cumprod() * 100.0
+    running_max = cum.cummax()
+    dd = (cum / running_max) - 1.0
+    peak_idx = cum.idxmax()
+    perf_total = _round_or_none(float(cum.iloc[-1]) - 100.0, 2)
+
+    met = compute_series_metrics(clean, rf_annual=0.0) if n_obs >= 2 else {}
+    snap: dict[str, Any] = {
+        "first_date": first_dt.strftime("%Y-%m-%d"),
+        "last_date": last_dt.strftime("%Y-%m-%d"),
+        "n_obs": n_obs,
+        "years_span": _round_or_none(years_span, 2),
+        "perf_1m_pct": perf_1m,
+        "perf_3m_pct": perf_3m,
+        "perf_6m_pct": perf_6m,
+        "perf_ytd_pct": perf_ytd,
+        "perf_1y_pct": perf_1y,
+        "perf_3y_pct": perf_3y,
+        "perf_5y_pct": perf_5y,
+        "perf_since_first_pct": perf_total,
+        "cagr_pct": _round_or_none(met.get("cagr") * 100.0 if met.get("cagr") is not None else None, 2),
+        "volatility_pct": _round_or_none(
+            met.get("volatility") * 100.0 if met.get("volatility") is not None else None, 2
+        ),
+        "max_drawdown_pct": _round_or_none(
+            met.get("max_drawdown") * 100.0 if met.get("max_drawdown") is not None else None, 2
+        ),
+        "current_drawdown_pct": _round_or_none(float(dd.iloc[-1]) * 100.0, 2),
+        "peak_date": peak_idx.strftime("%Y-%m-%d") if peak_idx is not None else None,
+        "vl_base100_last": _round_or_none(float(cum.iloc[-1]), 2),
+    }
+    if include_vl_series:
+        snap["vl_monthly_base100"] = _sample_monthly_base100(clean, max_months=max_months)
+    return snap
+
+
+def _split_string_tokens(value: list[str] | str | None, *, split_spaces: bool = False) -> list[str]:
+    if value is None:
+        return []
+    raw_items = [value] if isinstance(value, str) else list(value)
+    pat = r"[,;\s]+" if split_spaces else r"[,;]+"
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        for tok in re.split(pat, str(item or "").strip()):
+            t = tok.strip()
+            if t and t.casefold() not in seen:
+                seen.add(t.casefold())
+                out.append(t)
+    return out
+
+
+def _clean_frontier_point(pt: dict[str, Any] | None, names_map: dict[str, str]) -> dict[str, Any] | None:
+    if not isinstance(pt, dict):
+        return None
+    raw_w = pt.get("weights_pct") or {}
+    weights_named = [
+        {
+            "isin": str(k),
+            "nom": str(names_map.get(str(k), str(k))),
+            "poids_pct": _round_or_none(v, 2),
+        }
+        for k, v in raw_w.items()
+        if float(v or 0.0) > 0.01
+    ]
+    weights_named.sort(key=lambda x: -(x["poids_pct"] or 0.0))
+    return {
+        "label": str(pt.get("label") or ""),
+        "expected_return_pct": _round_or_none(pt.get("expected_return_pct"), 2),
+        "volatility_pct": _round_or_none(pt.get("volatility_pct"), 2),
+        "sharpe": _round_or_none(pt.get("sharpe"), 3),
+        "class_weights_pct": {
+            str(k): _round_or_none(v, 2) for k, v in (pt.get("class_weights_pct") or {}).items()
+        },
+        "weights": weights_named,
+    }
+
+
+def _clean_records(df: pd.DataFrame) -> list[dict[str, Any]]:
+    if df is None or df.empty:
+        return []
+    records: list[dict[str, Any]] = []
+    for _, row in df.iterrows():
+        rec: dict[str, Any] = {}
+        for col, val in row.items():
+            if isinstance(val, (bool, np.bool_)):
+                rec[str(col)] = bool(val)
+            elif isinstance(val, (int, np.integer)):
+                rec[str(col)] = int(val)
+            elif isinstance(val, (float, np.floating)):
+                rec[str(col)] = _round_or_none(val, 2)
+            elif isinstance(val, pd.Timestamp):
+                rec[str(col)] = val.strftime("%Y-%m-%d")
+            elif val is None or (isinstance(val, float) and np.isnan(val)):
+                rec[str(col)] = None
+            else:
+                rec[str(col)] = str(val)
+        records.append(rec)
+    return records
+
+
+OPTIMIZ_SRI_BANDS: list[tuple[float, int, str]] = [
+    (0.5, 1, "< 0,5 %"),
+    (2.0, 2, "0,5 % – 2,0 %"),
+    (5.0, 3, "2,0 % – 5,0 %"),
+    (10.0, 4, "5,0 % – 10,0 %"),
+    (15.0, 5, "10,0 % – 15,0 %"),
+    (25.0, 6, "15,0 % – 25,0 %"),
+    (float("inf"), 7, ">= 25,0 %"),
+]
+
+EXPOSURE_DIMENSION_LABELS: dict[str, str] = {
+    "devises": "Devises",
+    "geographie_actions": "Géographie (Actions)",
+    "secteurs_actions": "Secteurs (Actions)",
+    "capitalisations_actions": "Capitalisations (Actions)",
+    "styles_actions": "Styles (Actions)",
+    "geographie_obligations": "Géographie (Obligations)",
+    "duree_obligations": "Durées / Maturités (Obligations)",
+    "notations_obligations": "Notations crédit (Obligations)",
+    "emetteurs_obligations": "Émetteurs (Obligations)",
+    "decompo_classes": "Décomposition par classe (Flexibles)",
+}
+
+
+def load_funds_exposures_cache(path: Path = FONDS_EXPOSITIONS_FILE) -> dict[str, Any]:
+    """Charge le cache local des expositions et profils PRIIPs extraits d'Optimiz-Portfolio."""
+    p = Path(path)
+    if not p.is_file():
+        return {"updated_at": "", "source": "Quantalys Optimiz-Portfolio", "fonds": {}}
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {"updated_at": "", "source": "Quantalys Optimiz-Portfolio", "fonds": {}}
+    if not isinstance(raw, dict):
+        return {"updated_at": "", "source": "Quantalys Optimiz-Portfolio", "fonds": {}}
+    fonds_raw = raw.get("fonds")
+    fonds_clean = {
+        _normalize_isin(k): v
+        for k, v in (fonds_raw.items() if isinstance(fonds_raw, dict) else [])
+        if _normalize_isin(k) and isinstance(v, dict)
+    }
+    return {
+        "updated_at": str(raw.get("updated_at") or ""),
+        "source": str(raw.get("source") or "Quantalys Optimiz-Portfolio"),
+        "fonds": fonds_clean,
+    }
+
+
+def save_funds_exposures_cache(
+    data: dict[str, Any],
+    path: Path = FONDS_EXPOSITIONS_FILE,
+) -> dict[str, Any]:
+    """Sauvegarde atomiquement le cache des expositions Optimiz-Portfolio."""
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "updated_at": str(data.get("updated_at") or ""),
+        "source": str(data.get("source") or "Quantalys Optimiz-Portfolio"),
+        "fonds": data.get("fonds") if isinstance(data.get("fonds"), dict) else {},
+    }
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(p)
+    return payload
+
+
+def vol_pct_to_optimiz_sri(vol_pct: float | None) -> tuple[int | None, str, float | None, float | None]:
+    """Convertit une volatilité annualisée hebdomadaire (%) en note SRI 1–7 selon l'échelle ESMA/Optimiz."""
+    if vol_pct is None:
+        return None, "N/D", None, None
+    try:
+        v = float(vol_pct)
+    except (TypeError, ValueError):
+        return None, "N/D", None, None
+    if np.isnan(v) or np.isinf(v) or v < 0:
+        return None, "N/D", None, None
+    prev_bound = 0.0
+    for upper, sri_val, label in OPTIMIZ_SRI_BANDS:
+        if v < upper:
+            up_out = None if np.isinf(upper) else float(upper)
+            return sri_val, label, float(prev_bound), up_out
+        prev_bound = upper
+    return 7, ">= 25,0 %", 25.0, None
+
+
+def _to_weekly_returns_df(returns_df: pd.DataFrame) -> pd.DataFrame:
+    """Convertit une matrice de rendements quotidiens ou hebdo en rendements hebdomadaires composés (W-FRI)."""
+    if returns_df is None or returns_df.empty:
+        return pd.DataFrame()
+    idx = pd.DatetimeIndex(returns_df.index).sort_values()
+    if len(idx) >= 2:
+        med_gap = float(np.median(np.diff(idx.values).astype("timedelta64[D]").astype("float64")))
+        if 5.5 <= med_gap <= 8.5:
+            return returns_df.sort_index().copy()
+
+    def _compound(col: pd.Series) -> float:
+        vals = col.dropna()
+        if vals.empty:
+            return np.nan
+        return float(np.prod(1.0 + vals.to_numpy(dtype="float64")) - 1.0)
+
+    weekly = returns_df.sort_index().resample("W-FRI").apply(_compound)
+    return weekly.dropna(how="all")
+
+
+def compute_portfolio_optimiz_sri(
+    returns_df: pd.DataFrame,
+    isins: list[str],
+    weights_by_isin: dict[str, float],
+    funds_meta: list[dict[str, Any]],
+    *,
+    rebalance: str = "monthly",
+    exposures_cache: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Calcule le SRI d'allocation selon la méthodologie Optimiz-Portfolio (volatilité hebdo 5 ans → échelle 1–7)."""
+    clean_isins = [_normalize_isin(x) for x in isins if _normalize_isin(x)]
+    meta_map = {_normalize_isin(m.get("Code ISIN")): m for m in (funds_meta or [])}
+    exp_cache = exposures_cache if isinstance(exposures_cache, dict) else load_funds_exposures_cache()
+    fonds_cache = exp_cache.get("fonds") or {}
+
+    weekly_df = _to_weekly_returns_df(returns_df)
+    sliced = slice_returns_window(weekly_df, clean_isins, horizon="5 ans", min_obs=12)
+    aligned_w: pd.DataFrame = sliced["aligned_df"]
+
+    # Calcul individuel par fonds (SRI DIC + SRI VL hebdo 5 ans)
+    per_fund_sri: list[dict[str, Any]] = []
+    w_sum_sri = 0.0
+    w_sum_used = 0.0
+    for isin_u in clean_isins:
+        m = meta_map.get(isin_u, {})
+        fc = fonds_cache.get(isin_u) or {}
+        sri_dic = fc.get("sri_dic")
+        try:
+            sri_dic_int = int(sri_dic) if sri_dic is not None and 1 <= int(sri_dic) <= 7 else None
+        except (TypeError, ValueError):
+            sri_dic_int = None
+
+        vol_i_pct: float | None = None
+        sri_vl_int: int | None = None
+        if not weekly_df.empty and isin_u in weekly_df.columns:
+            col = weekly_df[isin_u].dropna()
+            if not col.empty:
+                end_dt = col.index[-1]
+                col_5y = col.loc[col.index >= end_dt - pd.DateOffset(years=5)]
+                if len(col_5y) >= 12:
+                    vol_i_pct = _round_or_none(float(col_5y.std(ddof=1) * np.sqrt(52.0) * 100.0), 2)
+                    sri_vl_int, _, _, _ = vol_pct_to_optimiz_sri(vol_i_pct)
+
+        w_i = max(float(weights_by_isin.get(isin_u, 0.0) or 0.0), 0.0)
+        eff_sri_i = sri_dic_int if sri_dic_int is not None else sri_vl_int
+        if eff_sri_i is not None and w_i > 0:
+            w_sum_sri += w_i * eff_sri_i
+            w_sum_used += w_i
+
+        per_fund_sri.append(
+            {
+                "isin": isin_u,
+                "nom": str(m.get("Nom") or isin_u),
+                "poids_pct": _round_or_none(w_i, 2),
+                "sri_dic": sri_dic_int,
+                "sri_vl_5y": sri_vl_int,
+                "vol_weekly_5y_pct": vol_i_pct,
+            }
+        )
+
+    sri_weighted_avg = _round_or_none(w_sum_sri / w_sum_used, 2) if w_sum_used > 0 else None
+
+    if aligned_w.empty or len(aligned_w) < 4:
+        return {
+            "sri_optimiz": None,
+            "vol_weekly_5y_pct": None,
+            "band_label": "N/D",
+            "lower_bound_pct": None,
+            "upper_bound_pct": None,
+            "margin_to_next_sri_pct": None,
+            "margin_to_prev_sri_pct": None,
+            "years_used": 0.0,
+            "is_full_5y": False,
+            "start_date": None,
+            "end_date": None,
+            "n_weeks": 0,
+            "sri_weighted_avg": sri_weighted_avg,
+            "diversification_effect": None,
+            "active_isins": [],
+            "excluded_isins": list(clean_isins),
+            "per_fund_sri": per_fund_sri,
+            "method": "Volatilité annualisée hebdomadaire sur 5 ans (échelle ESMA/Optimiz 1–7)",
+        }
+
+    port_w, _, _ = simulate_portfolio_returns(aligned_w, weights_by_isin, rebalance=rebalance)
+    vol_5y_pct = _round_or_none(float(port_w.std(ddof=1) * np.sqrt(52.0) * 100.0), 2)
+    sri_opt, band_lbl, lo_b, hi_b = vol_pct_to_optimiz_sri(vol_5y_pct)
+
+    margin_next = _round_or_none(hi_b - vol_5y_pct, 2) if (hi_b is not None and vol_5y_pct is not None) else None
+    margin_prev = _round_or_none(vol_5y_pct - lo_b, 2) if (lo_b is not None and vol_5y_pct is not None) else None
+    years_used = _round_or_none(sliced.get("actual_years"), 2) or 0.0
+    div_eff = (
+        _round_or_none(float(sri_opt) - float(sri_weighted_avg), 2)
+        if (sri_opt is not None and sri_weighted_avg is not None)
+        else None
+    )
+
+    return {
+        "sri_optimiz": sri_opt,
+        "vol_weekly_5y_pct": vol_5y_pct,
+        "band_label": band_lbl,
+        "lower_bound_pct": lo_b,
+        "upper_bound_pct": hi_b,
+        "margin_to_next_sri_pct": margin_next,
+        "margin_to_prev_sri_pct": margin_prev,
+        "years_used": years_used,
+        "is_full_5y": bool(years_used >= 4.75),
+        "start_date": sliced["start_date"].strftime("%Y-%m-%d") if sliced["start_date"] is not None else None,
+        "end_date": sliced["end_date"].strftime("%Y-%m-%d") if sliced["end_date"] is not None else None,
+        "n_weeks": int(len(aligned_w)),
+        "sri_weighted_avg": sri_weighted_avg,
+        "diversification_effect": div_eff,
+        "active_isins": list(sliced.get("active_isins", [])),
+        "excluded_isins": list(sliced.get("excluded_isins", [])),
+        "per_fund_sri": per_fund_sri,
+        "method": "Volatilité annualisée hebdomadaire sur 5 ans (échelle ESMA/Optimiz 1–7)",
+    }
+
+
+def _strip_accents_lower(text: str) -> str:
+    import unicodedata
+
+    t = unicodedata.normalize("NFKD", str(text or "")).encode("ascii", "ignore").decode("ascii").lower()
+    return re.sub(r"\s+", " ", t).strip()
+
+
+_GEO_ALIASES: dict[str, str] = {
+    "usa": "Amérique du Nord / USA",
+    "us": "Amérique du Nord / USA",
+    "etats-unis": "Amérique du Nord / USA",
+    "etats unis": "Amérique du Nord / USA",
+    "amerique du nord": "Amérique du Nord / USA",
+    "europe": "Europe",
+    "zone euro": "Europe",
+    "europe ex-uk": "Europe",
+    "europe ex uk": "Europe",
+    "europe hors uk": "Europe",
+    "japon": "Japon",
+    "asie": "Asie-Pacifique",
+    "pacif. ex japon": "Asie-Pacifique",
+    "pacifique ex japon": "Asie-Pacifique",
+    "asie pacifique": "Asie-Pacifique",
+    "asie-pacifique": "Asie-Pacifique",
+    "marches emerg.": "Pays émergents",
+    "marches emergents": "Pays émergents",
+    "pays emergents": "Pays émergents",
+    "emergents": "Pays émergents",
+    "monetaire": "Liquidités / Monétaire",
+    "liquidites": "Liquidités / Monétaire",
+    "cash": "Liquidités / Monétaire",
+    "non analyse": "Non analysé",
+    "autre": "Autres",
+    "autres": "Autres",
+}
+
+_SECTOR_ALIASES: dict[str, str] = {
+    "conso de base": "Consommation de base",
+    "consommation de base": "Consommation de base",
+    "conso discretionnaire": "Conso. discrétionnaire",
+    "consommation discretionnaire": "Conso. discrétionnaire",
+    "consommation cyclique": "Conso. discrétionnaire",
+    "consommation": "Consommation",
+    "materiels": "Matériaux",
+    "materiaux": "Matériaux",
+    "serv. collectivites": "Services aux collectivités",
+    "services aux collectivites": "Services aux collectivités",
+    "services collectivites": "Services aux collectivités",
+    "telecommunications": "Télécommunications",
+    "services de communication": "Télécommunications",
+    "technologies": "Technologies",
+    "technologie": "Technologies",
+    "energie": "Énergie",
+    "sante": "Santé",
+    "finance": "Finance",
+    "services financiers": "Finance",
+    "industrie": "Industrie",
+    "autre": "Autres",
+    "autres": "Autres",
+    "non analyse": "Non analysé",
+}
+
+_CAPI_ALIASES: dict[str, str] = {
+    "grandes cap": "Grandes Cap.",
+    "grandes cap.": "Grandes Cap.",
+    "moyennes cap": "Moyennes Cap.",
+    "moyennes cap.": "Moyennes Cap.",
+    "petites cap": "Petites Cap.",
+    "petites cap.": "Petites Cap.",
+    "monetaire": "Liquidités / Monétaire",
+    "liquidites": "Liquidités / Monétaire",
+    "non analyse": "Non analysé",
+    "autre": "Autres",
+    "autres": "Autres",
+}
+
+
+def _normalize_exposure_label(dim_key: str, raw_label: str) -> str:
+    """Harmonise les synonymes Optimiz-Portfolio (fiches fonds vs transparence portefeuille)."""
+    cleaned = re.sub(r"\s+", " ", str(raw_label or "")).strip()
+    if not cleaned:
+        return ""
+    norm = _strip_accents_lower(cleaned)
+
+    if dim_key in ("geographie_actions", "geographie_obligations"):
+        norm_no_pfx = re.sub(r"^(?:act\.|oblig\.|obl\.)\s*", "", norm).strip()
+        if norm_no_pfx in _GEO_ALIASES:
+            return _GEO_ALIASES[norm_no_pfx]
+        if norm in _GEO_ALIASES:
+            return _GEO_ALIASES[norm]
+        return re.sub(r"^(?:Act\.|Oblig\.|Obl\.)\s*", "", cleaned, flags=re.I).strip() or cleaned
+
+    if dim_key == "secteurs_actions":
+        return _SECTOR_ALIASES.get(norm, cleaned)
+
+    if dim_key == "capitalisations_actions":
+        return _CAPI_ALIASES.get(norm, cleaned)
+
+    if dim_key == "devises":
+        if norm in ("autre", "autres"):
+            return "Autres"
+        if norm == "non analyse":
+            return "Non analysé"
+        return cleaned.upper()
+
+    return cleaned
+
+
+def compute_portfolio_exposures(
+    isins: list[str],
+    weights_by_isin: dict[str, float],
+    exposures_cache: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Agrège les expositions pondérées (devises, géographie, secteurs, notations, durées, Top 10, frais PRIIPs)."""
+    clean_isins = [_normalize_isin(x) for x in isins if _normalize_isin(x)]
+    exp_cache = exposures_cache if isinstance(exposures_cache, dict) else load_funds_exposures_cache()
+    fonds_cache = exp_cache.get("fonds") or {}
+
+    raw_w = [max(float(weights_by_isin.get(i, 0.0) or 0.0), 0.0) for i in clean_isins]
+    tot_w = sum(raw_w)
+    if tot_w > 0:
+        norm_w = {i: w / tot_w for i, w in zip(clean_isins, raw_w)}
+    else:
+        eq = 1.0 / len(clean_isins) if clean_isins else 0.0
+        norm_w = {i: eq for i in clean_isins}
+
+    funds_with_exp = 0
+    covered_w_global = 0.0
+    frais_num = 0.0
+    frais_den = 0.0
+    per_fund_summary: list[dict[str, Any]] = []
+    holdings_agg: dict[str, dict[str, Any]] = {}
+
+    dim_keys = list(EXPOSURE_DIMENSION_LABELS.keys())
+    dimensions_out: dict[str, dict[str, Any]] = {}
+
+    for isin_u in clean_isins:
+        fc = fonds_cache.get(isin_u)
+        w_i = norm_w.get(isin_u, 0.0)
+        if not isinstance(fc, dict):
+            per_fund_summary.append(
+                {
+                    "isin": isin_u,
+                    "poids_pct": _round_or_none(w_i * 100.0, 2),
+                    "has_data": False,
+                    "sri_dic": None,
+                    "devise_cotation": "",
+                    "frais_courants_priips_pct": None,
+                    "dimensions": [],
+                }
+            )
+            continue
+
+        funds_with_exp += 1
+        covered_w_global += w_i
+        fc_frais = fc.get("frais_courants_priips_pct")
+        if fc_frais is not None and w_i > 0:
+            try:
+                frais_num += w_i * float(fc_frais)
+                frais_den += w_i
+            except (TypeError, ValueError):
+                pass
+
+        for h in fc.get("top_holdings") or []:
+            if not isinstance(h, dict):
+                continue
+            h_nom = str(h.get("nom") or "").strip()
+            h_pct = h.get("poids_pct")
+            if not h_nom or h_pct is None or w_i <= 0:
+                continue
+            h_key = h_nom.upper()
+            contrib = w_i * float(h_pct)
+            cur = holdings_agg.get(h_key)
+            if cur is None:
+                holdings_agg[h_key] = {
+                    "nom": h_nom,
+                    "poids_pct": contrib,
+                    "secteur": str(h.get("secteur") or "").strip(),
+                    "pays": str(h.get("pays") or "").strip(),
+                }
+            else:
+                cur["poids_pct"] += contrib
+
+        per_fund_summary.append(
+            {
+                "isin": isin_u,
+                "poids_pct": _round_or_none(w_i * 100.0, 2),
+                "has_data": True,
+                "sri_dic": fc.get("sri_dic"),
+                "devise_cotation": str(fc.get("devise_cotation") or ""),
+                "frais_courants_priips_pct": _round_or_none(fc_frais, 2),
+                "dimensions": sorted((fc.get("exposures") or {}).keys()),
+                "updated_at": str(fc.get("updated_at") or ""),
+            }
+        )
+
+    for dk in dim_keys:
+        agg_raw: dict[str, float] = {}
+        dim_cov_w = 0.0
+        for isin_u in clean_isins:
+            w_i = norm_w.get(isin_u, 0.0)
+            if w_i <= 0:
+                continue
+            fc = fonds_cache.get(isin_u)
+            if not isinstance(fc, dict):
+                continue
+            exps = fc.get("exposures") or {}
+            d_map = exps.get(dk)
+            # Repli propre sur la devise de cotation pour la dimension `devises`
+            if dk == "devises" and (not isinstance(d_map, dict) or not d_map):
+                dc = str(fc.get("devise_cotation") or "").strip().upper()
+                if dc:
+                    d_map = {dc: 100.0}
+            if not isinstance(d_map, dict) or not d_map:
+                continue
+            dim_cov_w += w_i
+            for lbl, pct_val in d_map.items():
+                try:
+                    fv = float(pct_val or 0.0)
+                except (TypeError, ValueError):
+                    continue
+                if fv <= 0:
+                    continue
+                norm_lbl = _normalize_exposure_label(dk, str(lbl))
+                if not norm_lbl:
+                    continue
+                agg_raw[norm_lbl] = agg_raw.get(norm_lbl, 0.0) + w_i * fv
+
+        if dim_cov_w > 0 and agg_raw:
+            weights_covered = {
+                lbl: _round_or_none(v / dim_cov_w, 2)
+                for lbl, v in sorted(agg_raw.items(), key=lambda kv: -kv[1])
+                if v / dim_cov_w >= 0.05
+            }
+            weights_portfolio = {
+                lbl: _round_or_none(v, 2)
+                for lbl, v in sorted(agg_raw.items(), key=lambda kv: -kv[1])
+                if v >= 0.05
+            }
+            dimensions_out[dk] = {
+                "label": EXPOSURE_DIMENSION_LABELS[dk],
+                "covered_weight_pct": _round_or_none(dim_cov_w * 100.0, 1),
+                "weights_covered_pct": weights_covered,
+                "weights_portfolio_pct": weights_portfolio,
+            }
+
+    top_holdings = sorted(holdings_agg.values(), key=lambda x: -float(x["poids_pct"]))[:10]
+    for h in top_holdings:
+        h["poids_pct"] = _round_or_none(h["poids_pct"], 2)
+
+    return {
+        "updated_at": str(exp_cache.get("updated_at") or ""),
+        "funds_total": len(clean_isins),
+        "funds_with_exposures": funds_with_exp,
+        "covered_weight_pct": _round_or_none(covered_w_global * 100.0, 1),
+        "frais_courants_priips_ponderes_pct": _round_or_none(frais_num / frais_den, 2) if frais_den > 0 else None,
+        "dimensions": dimensions_out,
+        "top_holdings": top_holdings,
+        "per_fund_summary": per_fund_summary,
+    }
+
+
+def parse_alloc_specs(
+    alloc: list[str] | str | None,
+) -> tuple[list[str], dict[str, float]]:
+    """Parse des pondérations `ISIN=PCT` (ou `ISIN:PCT`, décimales `,` ou `.`)."""
+    if alloc is None:
+        return [], {}
+    tokens = _split_string_tokens(alloc, split_spaces=True)
+    ordered_isins: list[str] = []
+    weights: dict[str, float] = {}
+    for tok in tokens:
+        m = re.match(r"^([A-Za-z0-9]+)\s*[=:]\s*([0-9]+(?:[.,][0-9]+)?)\s*%?$", tok.strip())
+        if not m:
+            continue
+        isin_u = _normalize_isin(m.group(1))
+        if not isin_u:
+            continue
+        try:
+            pct = float(m.group(2).replace(",", "."))
+        except ValueError:
+            continue
+        if isin_u not in weights:
+            ordered_isins.append(isin_u)
+        weights[isin_u] = max(pct, 0.0)
+    return ordered_isins, weights
+
+
+def build_quant_analysis_dossier_for_llm(
+    *,
+    liste_types: list[str] | str | None = None,
+    isins: list[str] | str | None = None,
+    alloc: list[str] | str | None = None,
+    scenario_label: str = "",
+    weights_by_isin: dict[str, float] | None = None,
+    horizon: str = "3 ans",
+    frequency: str = "daily_bdays",
+    rebalance: str = "monthly",
+    rf_annual: float = 0.0,
+    max_weight: float = 1.0,
+    include_vl_series: bool = True,
+    include_correlations: bool = True,
+    include_marginal: bool = True,
+    include_frontier: bool = True,
+    include_eligibility: bool = True,
+    include_docs_inventory: bool = True,
+    include_sri: bool = True,
+    include_exposures: bool = True,
+    cache_dir: Path = REAL_DATA_FONDS_MODELES_DIR,
+    fallback_global_dir: Path | None = None,
+    return_raw_objects: bool = False,
+) -> dict[str, Any] | tuple[dict[str, Any], dict[str, Any]]:
+    """Construit un dossier quantitatif complet JSON-sûr (VL, backtest, corrélations, marginales, Markowitz, éligibilité, docs)."""
+    from fonds_modeles_utils import load_funds_eligibility, load_model_lists
+
+    eff_horizon = str(horizon or "3 ans").strip()
+    if eff_horizon not in ("1 an", "3 ans", "5 ans", "Max"):
+        eff_horizon = "3 ans"
+    eff_freq = str(frequency or "daily_bdays").strip()
+    if eff_freq not in ("daily_bdays", "weekly"):
+        eff_freq = "daily_bdays"
+    eff_rebalance = str(rebalance or "monthly").strip()
+    if eff_rebalance not in ("monthly", "annual", "buy_and_hold", "daily"):
+        eff_rebalance = "monthly"
+    eff_rf = float(rf_annual or 0.0)
+    eff_max_w = min(max(float(max_weight if max_weight is not None else 1.0), 0.10), 1.0)
+
+    list_queries = _split_string_tokens(liste_types, split_spaces=False)
+    explicit_isins = [_normalize_isin(x) for x in _split_string_tokens(isins, split_spaces=True)]
+    explicit_isins = [x for x in explicit_isins if x]
+    alloc_isins, alloc_weights = parse_alloc_specs(alloc)
+    for ai in alloc_isins:
+        if ai not in explicit_isins:
+            explicit_isins.append(ai)
+
+    all_model_lists = load_model_lists()
+    # Index global des métadonnées connues (Nom / Type) pour les appels autonomes via --alloc / --isin
+    known_funds_meta: dict[str, dict[str, str]] = {}
+    for ml in all_model_lists:
+        for f in ml.get("fonds") or []:
+            fi = _normalize_isin(f.get("Code ISIN") or f.get("isin") or "")
+            if fi and fi not in known_funds_meta:
+                known_funds_meta[fi] = {
+                    "Nom": str(f.get("Nom") or f.get("nom") or fi).strip(),
+                    "Type": str(f.get("Type") or f.get("type") or "OPC").strip(),
+                }
+
+    matched_lists: list[dict[str, Any]] = []
+    matched_ids: set[str] = set()
+    unresolved_lists: list[str] = []
+
+    for q in list_queries:
+        q_cf = q.casefold()
+        exact = [
+            ml
+            for ml in all_model_lists
+            if str(ml.get("id") or "").strip().casefold() == q_cf
+            or str(ml.get("nom") or "").strip().casefold() == q_cf
+        ]
+        found = exact or [
+            ml
+            for ml in all_model_lists
+            if q_cf in str(ml.get("id") or "").strip().casefold()
+            or q_cf in str(ml.get("nom") or "").strip().casefold()
+        ]
+        if not found:
+            unresolved_lists.append(q)
+            continue
+        for ml in found:
+            lid = str(ml.get("id") or "")
+            if lid not in matched_ids:
+                matched_ids.add(lid)
+                matched_lists.append(ml)
+
+    if not matched_lists and not explicit_isins:
+        msg = "Aucune liste type ni code ISIN valide fourni."
+        if unresolved_lists:
+            msg = f"Liste(s) type(s) introuvable(s) : {', '.join(unresolved_lists)}."
+        raise ValueError(msg)
+
+    # Consolidation des supports et pondérations
+    consolidated_by_isin: dict[str, dict[str, Any]] = {}
+    for ml in matched_lists:
+        ml_name = str(ml.get("nom") or ml.get("id") or "").strip()
+        for f in ml.get("fonds") or []:
+            isin_u = _normalize_isin(f.get("Code ISIN") or f.get("isin") or "")
+            if not isin_u:
+                continue
+            try:
+                p_raw = float(str(f.get("Poids (%)", f.get("poids_pct", 0.0)) or 0.0).replace(",", "."))
+            except (TypeError, ValueError):
+                p_raw = 0.0
+            entry = consolidated_by_isin.get(isin_u)
+            if entry is None:
+                consolidated_by_isin[isin_u] = {
+                    "Code ISIN": isin_u,
+                    "Nom": str(f.get("Nom") or f.get("nom") or isin_u).strip(),
+                    "Type": str(f.get("Type") or f.get("type") or "OPC").strip(),
+                    "Poids (%)": max(p_raw, 0.0),
+                    "listes": [ml_name] if ml_name else [],
+                }
+            else:
+                entry["Poids (%)"] += max(p_raw, 0.0)
+                if ml_name and ml_name not in entry["listes"]:
+                    entry["listes"].append(ml_name)
+
+    for isin_u in explicit_isins:
+        if isin_u not in consolidated_by_isin:
+            km = known_funds_meta.get(isin_u) or {}
+            consolidated_by_isin[isin_u] = {
+                "Code ISIN": isin_u,
+                "Nom": str(km.get("Nom") or isin_u),
+                "Type": str(km.get("Type") or "OPC"),
+                "Poids (%)": 0.0,
+                "listes": [],
+            }
+
+    if isinstance(weights_by_isin, dict) and weights_by_isin:
+        for k, v in weights_by_isin.items():
+            isin_u = _normalize_isin(k)
+            if isin_u in consolidated_by_isin:
+                try:
+                    consolidated_by_isin[isin_u]["Poids (%)"] = max(float(v or 0.0), 0.0)
+                except (TypeError, ValueError):
+                    pass
+
+    # Si `alloc` est fourni, ses pondérations priment exactement pour simuler l'allocation proposée
+    if alloc_weights:
+        for isin_u, info in consolidated_by_isin.items():
+            info["Poids (%)"] = float(alloc_weights.get(isin_u, 0.0))
+
+    # Renormalisation si la somme des poids est > 0 et qu'on a plusieurs listes ou un écart > 0.01
+    total_w = sum(float(v["Poids (%)"]) for v in consolidated_by_isin.values())
+    if total_w > 0:
+        for v in consolidated_by_isin.values():
+            v["Poids (%)"] = round(float(v["Poids (%)"]) / total_w * 100.0, 4)
+
+    all_isins = list(consolidated_by_isin.keys())
+
+    # Chargement des rendements : cache dédié de chaque liste puis fallback global
+    returns_df = pd.DataFrame()
+    names_from_csv: dict[str, str] = {}
+    sources_used: list[str] = []
+    global_dir = Path(fallback_global_dir) if fallback_global_dir is not None else Path(REAL_DATA_FONDS_PATH)
+
+    for ml in matched_lists:
+        ml_isins = [
+            _normalize_isin(f.get("Code ISIN") or f.get("isin") or "")
+            for f in (ml.get("fonds") or [])
+        ]
+        ml_isins = [x for x in ml_isins if x]
+        if not ml_isins:
+            continue
+        loaded = load_model_list_returns(
+            str(ml.get("id") or ""),
+            ml_isins,
+            frequency=eff_freq,
+            cache_dir=cache_dir,
+            fallback_global_dir=global_dir,
+        )
+        src = str(loaded.get("source") or "")
+        if src and src != "aucune" and src not in sources_used:
+            sources_used.append(src)
+        for k, v in (loaded.get("names_by_isin") or {}).items():
+            names_from_csv.setdefault(k, v)
+        part_df = loaded.get("returns_df")
+        if isinstance(part_df, pd.DataFrame) and not part_df.empty:
+            if returns_df.empty:
+                returns_df = part_df.copy()
+            else:
+                new_cols = [c for c in part_df.columns if c not in returns_df.columns]
+                if new_cols:
+                    returns_df = returns_df.join(part_df[new_cols], how="outer").sort_index()
+                overlap_cols = [c for c in part_df.columns if c in returns_df.columns]
+                if overlap_cols:
+                    returns_df = returns_df.combine_first(part_df[overlap_cols]).sort_index()
+
+    missing_after_lists = [i for i in all_isins if i not in returns_df.columns]
+    # Scan multi-caches CSV de listes (utile lors d'un appel autonome via --alloc / --isin)
+    if missing_after_lists and Path(cache_dir).is_dir():
+        cache_csvs = sorted(
+            [p for p in Path(cache_dir).glob("*.csv") if p.is_file()],
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        for c_csv in cache_csvs:
+            still_missing = [i for i in missing_after_lists if i not in returns_df.columns]
+            if not still_missing:
+                break
+            try:
+                c_df, c_names = parse_quantalys_returns_csv(c_csv, isins=still_missing, frequency=eff_freq)
+            except Exception:
+                continue
+            if c_df.empty:
+                continue
+            if returns_df.empty:
+                returns_df = c_df.copy()
+            else:
+                new_cols = [c for c in c_df.columns if c not in returns_df.columns]
+                if new_cols:
+                    returns_df = returns_df.join(c_df[new_cols], how="outer").sort_index()
+            if "cache_liste" not in sources_used:
+                sources_used.append("cache_liste")
+            for k, v in c_names.items():
+                names_from_csv.setdefault(k, v)
+        missing_after_lists = [i for i in all_isins if i not in returns_df.columns]
+
+    if missing_after_lists:
+        global_csv = _find_latest_global_csv(global_dir)
+        if global_csv is not None:
+            g_df, g_names = parse_quantalys_returns_csv(global_csv, isins=missing_after_lists, frequency=eff_freq)
+            if not g_df.empty:
+                if returns_df.empty:
+                    returns_df = g_df.copy()
+                else:
+                    returns_df = returns_df.join(g_df, how="outer").sort_index()
+                if "export_global" not in sources_used:
+                    sources_used.append("export_global")
+                for k, v in g_names.items():
+                    names_from_csv.setdefault(k, v)
+
+    # Compléter les noms issus du CSV si le support a été saisi uniquement par ISIN
+    for isin_u, info in consolidated_by_isin.items():
+        if info["Nom"] == isin_u and isin_u in names_from_csv:
+            info["Nom"] = names_from_csv[isin_u]
+
+    funds_meta = enrich_funds_metadata(list(consolidated_by_isin.values()))
+    meta_by_isin = {_normalize_isin(m.get("Code ISIN")): m for m in funds_meta}
+    names_map = {i: str(meta_by_isin.get(i, {}).get("Nom") or consolidated_by_isin[i]["Nom"]) for i in all_isins}
+    weights_map = {i: float(consolidated_by_isin[i]["Poids (%)"]) for i in all_isins}
+
+    # Statistiques de couverture et évolution VL individuelle (sur TOUS les fonds)
+    per_fund_vl: list[dict[str, Any]] = []
+    for isin_u in all_isins:
+        m = meta_by_isin.get(isin_u, {})
+        has_col = (not returns_df.empty) and (isin_u in returns_df.columns)
+        col = returns_df[isin_u].dropna() if has_col else pd.Series(dtype="float64")
+        snap = _compute_trailing_vl_snapshot(col, include_vl_series=include_vl_series, max_months=18)
+        n_obs = snap["n_obs"]
+        ann_vol = (snap["volatility_pct"] or 0.0) / 100.0
+        if n_obs == 0:
+            cov_status = "Absent"
+        elif ann_vol < 0.002 and n_obs >= 20:
+            cov_status = "Quasi-constant / Fonds €"
+        elif n_obs < 60 or (snap["years_span"] or 0.0) < 0.5:
+            cov_status = "Historique court"
+        else:
+            cov_status = "OK"
+
+        per_fund_vl.append(
+            {
+                "isin": isin_u,
+                "nom": names_map[isin_u],
+                "type": str(m.get("Type") or consolidated_by_isin[isin_u]["Type"]),
+                "classe_actif": str(m.get("Classe d'actif") or "Allocation flexible"),
+                "poids_pct": _round_or_none(weights_map[isin_u], 2),
+                "listes": list(consolidated_by_isin[isin_u]["listes"]),
+                "coverage_status": cov_status,
+                **snap,
+            }
+        )
+
+    # SRI Optimiz (toujours sur 5 ans hebdo) & expositions Optimiz-Portfolio
+    exp_cache = load_funds_exposures_cache() if (include_sri or include_exposures) else None
+    optimiz_sri_out: dict[str, Any] | None = None
+    if include_sri:
+        optimiz_sri_out = compute_portfolio_optimiz_sri(
+            returns_df,
+            all_isins,
+            weights_map,
+            funds_meta,
+            rebalance=eff_rebalance,
+            exposures_cache=exp_cache,
+        )
+
+    exposures_out: dict[str, Any] | None = None
+    if include_exposures:
+        exposures_out = compute_portfolio_exposures(
+            all_isins,
+            weights_map,
+            exposures_cache=exp_cache,
+        )
+
+    # Alignement temporel commun et moteur quantitatif complet
+    sliced = slice_returns_window(returns_df, all_isins, horizon=eff_horizon, min_obs=20)
+    aligned_df: pd.DataFrame = sliced["aligned_df"]
+    window_info: dict[str, Any] = {
+        "requested_horizon": eff_horizon,
+        "start_date": sliced["start_date"].strftime("%Y-%m-%d") if sliced["start_date"] is not None else None,
+        "end_date": sliced["end_date"].strftime("%Y-%m-%d") if sliced["end_date"] is not None else None,
+        "actual_years": _round_or_none(sliced["actual_years"], 2),
+        "n_obs_aligned": int(len(aligned_df)),
+        "shorter_than_requested": bool(sliced["shorter_than_requested"]),
+        "limiting_funds": [
+            {"isin": i, "nom": names_map.get(i, i)} for i in sliced.get("limiting_funds", [])
+        ],
+        "active_isins": list(sliced.get("active_isins", [])),
+        "excluded_isins": [
+            {"isin": i, "nom": names_map.get(i, i)} for i in sliced.get("excluded_isins", [])
+        ],
+        "rebalance": eff_rebalance,
+        "frequency": eff_freq,
+        "rf_annual_pct": _round_or_none(eff_rf * 100.0, 2),
+    }
+
+    backtest_out: dict[str, Any] | None = None
+    corr_out: dict[str, Any] | None = None
+    marginal_out: list[dict[str, Any]] = []
+    frontier_out: dict[str, Any] | None = None
+    frontier_warning: str | None = None
+    warnings: list[str] = []
+    bt_raw: dict[str, Any] | None = None
+    corr_raw: dict[str, Any] | None = None
+    marg_raw_df = pd.DataFrame()
+    fr_raw: dict[str, Any] | None = None
+
+    if aligned_df.empty:
+        warnings.append("Aucun historique VL commun suffisant (>= 20 observations) pour lancer le backtest.")
+    else:
+        bt = compute_backtest(
+            aligned_df,
+            funds_meta,
+            weights_map,
+            rebalance=eff_rebalance,
+            rf_annual=eff_rf,
+        )
+        bt_raw = bt
+        pm = bt["portfolio_metrics"]
+        port_r = bt["portfolio_returns"]
+        port_dd = bt["drawdown_df"]["Portefeuille"] if "Portefeuille" in bt["drawdown_df"].columns else pd.Series(dtype="float64")
+        cal_df = bt["calendar_returns_df"]
+        cal_dict: dict[str, dict[str, float | None]] = {}
+        for row_lbl, row_vals in cal_df.iterrows():
+            cal_dict[str(row_lbl)] = {str(yr): _round_or_none(v, 2) for yr, v in row_vals.items()}
+
+        backtest_out = {
+            "used_equal_weight": bool(bt["used_equal_weight"]),
+            "portfolio_metrics": {
+                "total_return_pct": _round_or_none(pm.get("total_return") * 100.0 if pm.get("total_return") is not None else None, 2),
+                "cagr_pct": _round_or_none(pm.get("cagr") * 100.0 if pm.get("cagr") is not None else None, 2),
+                "volatility_pct": _round_or_none(pm.get("volatility") * 100.0 if pm.get("volatility") is not None else None, 2),
+                "sharpe": _round_or_none(pm.get("sharpe"), 3),
+                "sortino": _round_or_none(pm.get("sortino"), 3),
+                "max_drawdown_pct": _round_or_none(pm.get("max_drawdown") * 100.0 if pm.get("max_drawdown") is not None else None, 2),
+                "current_drawdown_pct": _round_or_none(float(port_dd.iloc[-1]), 2) if not port_dd.empty else None,
+                "calmar": _round_or_none(pm.get("calmar"), 3),
+                "best_month_pct": _round_or_none(pm.get("best_month") * 100.0 if pm.get("best_month") is not None else None, 2),
+                "worst_month_pct": _round_or_none(pm.get("worst_month") * 100.0 if pm.get("worst_month") is not None else None, 2),
+                "pct_positive_months": _round_or_none(pm.get("pct_positive_months") * 100.0 if pm.get("pct_positive_months") is not None else None, 1),
+            },
+            "aligned_funds_metrics": _clean_records(bt["funds_metrics_df"]),
+            "calendar_returns": cal_dict,
+        }
+        if include_vl_series:
+            backtest_out["portfolio_monthly_base100"] = _sample_monthly_base100(port_r, max_months=24)
+
+        if aligned_df.shape[1] >= 2:
+            if include_correlations:
+                corr = compute_correlation_analysis(
+                    aligned_df,
+                    funds_meta,
+                    weights_map,
+                    sort_mode="asset_class",
+                    group_by_class=True,
+                )
+                corr_raw = corr
+                inter_df: pd.DataFrame = corr["intergroup_corr_df"]
+                inter_dict: dict[str, dict[str, float | None]] = {}
+                for r_name, r_vals in inter_df.iterrows():
+                    inter_dict[str(r_name)] = {str(c_name): _round_or_none(v, 2) for c_name, v in r_vals.items()}
+                pairs_df: pd.DataFrame = corr["pairs_df"]
+                top_pairs = _clean_records(pairs_df.head(8)) if not pairs_df.empty else []
+                low_pairs = (
+                    _clean_records(pairs_df.sort_values("Corrélation", ascending=True).head(5))
+                    if not pairs_df.empty
+                    else []
+                )
+                corr_out = {
+                    "intragroup_summary": _clean_records(corr["intragroup_summary_df"]),
+                    "intergroup_corr": inter_dict,
+                    "top_correlated_pairs": top_pairs,
+                    "lowest_correlated_pairs": low_pairs,
+                }
+
+            if include_marginal:
+                marg_df = compute_marginal_contributions(
+                    aligned_df,
+                    funds_meta,
+                    weights_map,
+                    rebalance=eff_rebalance,
+                )
+                marg_raw_df = marg_df
+                marginal_out = _clean_records(marg_df)
+
+            if include_frontier:
+                if len(aligned_df) >= 5:
+                    try:
+                        fr = compute_efficient_frontier(
+                            aligned_df,
+                            funds_meta,
+                            weights_map,
+                            rf_annual=eff_rf,
+                            max_weight=eff_max_w,
+                            n_points=25,
+                        )
+                        fr_raw = fr
+                        pts = fr.get("points") or []
+                        max_ret_pt = pts[-1] if pts else None
+                        frontier_out = {
+                            "max_weight_pct": _round_or_none(fr.get("eff_max_weight", eff_max_w) * 100.0, 1),
+                            "current_portfolio": _clean_frontier_point(fr.get("current"), names_map),
+                            "min_vol_portfolio": _clean_frontier_point(fr.get("min_vol"), names_map),
+                            "max_sharpe_portfolio": _clean_frontier_point(fr.get("max_sharpe"), names_map),
+                            "same_vol_efficient_portfolio": _clean_frontier_point(fr.get("same_vol"), names_map),
+                            "max_return_portfolio": _clean_frontier_point(max_ret_pt, names_map),
+                        }
+                    except ValueError as exc:
+                        frontier_warning = str(exc)
+                else:
+                    frontier_warning = "Moins de 5 observations communes pour la frontière efficiente."
+        elif include_correlations or include_marginal or include_frontier:
+            warnings.append("Moins de 2 supports alignés : corrélations, contributions marginales et frontière non calculées.")
+
+    # Éligibilité par contrat
+    eligibility_by_isin: dict[str, dict[str, list[str]]] = {}
+    if include_eligibility:
+        elig_data = load_funds_eligibility()
+        fonds_elig = elig_data.get("fonds") or {}
+        for isin_u in all_isins:
+            f_entry = fonds_elig.get(isin_u)
+            if not isinstance(f_entry, dict):
+                continue
+            statuts = f_entry.get("statuts") or {}
+            if not isinstance(statuts, dict) or not statuts:
+                continue
+            ouverts: list[str] = []
+            fermes: list[str] = []
+            indispo: list[str] = []
+            for ctr_lbl, st_val in sorted(statuts.items()):
+                sv = str(st_val or "").strip().lower()
+                if sv == "ouvert":
+                    ouverts.append(str(ctr_lbl))
+                elif sv == "ferme":
+                    fermes.append(str(ctr_lbl))
+                elif sv == "indisponible":
+                    indispo.append(str(ctr_lbl))
+            eligibility_by_isin[isin_u] = {
+                "ouverts": ouverts,
+                "fermes": fermes,
+                "indisponibles": indispo,
+            }
+
+    # Inventaire des PDF archivés
+    docs_inventory: dict[str, dict[str, Any]] = {}
+    if include_docs_inventory:
+        try:
+            from fonds_documents_utils import query_archived_documents
+
+            for isin_u in all_isins:
+                docs = [
+                    d
+                    for d in query_archived_documents(isin=isin_u)
+                    if _normalize_isin(d.get("isin")) == isin_u and d.get("exists_on_disk", True)
+                ]
+                latest_by_type: dict[str, dict[str, Any]] = {}
+                for d in docs:
+                    dt = str(d.get("doc_type") or "")
+                    if not dt:
+                        continue
+                    cur = latest_by_type.get(dt)
+                    if cur is None:
+                        latest_by_type[dt] = {
+                            "doc_id": d.get("doc_id"),
+                            "doc_date": d.get("doc_date"),
+                            "versions": 1,
+                        }
+                    else:
+                        cur["versions"] += 1
+                docs_inventory[isin_u] = {
+                    "count": len(docs),
+                    "latest_by_type": latest_by_type,
+                }
+        except Exception as exc:
+            warnings.append(f"Inventaire des documents indisponible : {exc}")
+
+    dossier: dict[str, Any] = {
+        "scenario_label": str(scenario_label or "").strip(),
+        "resolved_lists": [
+            {
+                "id": str(ml.get("id") or ""),
+                "nom": str(ml.get("nom") or ml.get("id") or ""),
+                "nb_fonds": len(ml.get("fonds") or []),
+            }
+            for ml in matched_lists
+        ],
+        "unresolved_lists": unresolved_lists,
+        "data_sources": sources_used,
+        "funds_total": len(all_isins),
+        "funds_with_vl": sum(1 for f in per_fund_vl if f["n_obs"] > 0),
+        "window": window_info,
+        "per_fund_vl": per_fund_vl,
+        "backtest": backtest_out,
+        "correlations": corr_out,
+        "marginal_contributions": marginal_out,
+        "efficient_frontier": frontier_out,
+        "frontier_warning": frontier_warning,
+        "eligibility_by_isin": eligibility_by_isin,
+        "docs_inventory": docs_inventory,
+        "optimiz_sri": optimiz_sri_out,
+        "exposures": exposures_out,
+        "warnings": warnings,
+    }
+    if return_raw_objects:
+        raw_bundle: dict[str, Any] = {
+            "aligned_df": aligned_df,
+            "funds_meta": funds_meta,
+            "names_map": names_map,
+            "weights_map": weights_map,
+            "backtest_raw": bt_raw,
+            "corr_raw": corr_raw,
+            "marginal_df": marg_raw_df,
+            "frontier_raw": fr_raw,
+        }
+        return dossier, raw_bundle
+    return dossier
